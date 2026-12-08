@@ -12,8 +12,35 @@
 3. **Type chunein:**
    - **AUTO** — buyer ko cheez payment approve hotay hi screen par mil jati hai. Is ke liye stock add karna lazmi hai (neeche dekhein).
    - **MANUAL** — ye service hai jo aap khud deliver karenge. Buyer ko sirf "Order confirmed" nazar aata hai.
+   - **FILE** — ek digital file (PDF/ZIP waghera) jo buyer payment approve hone ke baad khud download karta hai. Is ki tafseel neeche "FILE products" mein hai.
 4. **Save Product** dabayein. Product foran store par nazar aane lagega.
 5. Product badalna ho to list mein **Edit**, hatana ho to **Delete**.
+
+## Product ki tasveer (Image) aur ⭐ Featured
+1. Product form mein **Product Image** ke do tareeqay hain: kisi image ka **URL** likh dein, ya **Upload** se apne phone/computer se tasveer chunein (PNG/JPG/WEBP/GIF, **max 2 MB**). Upload karte hi preview nazar aata hai — phir **Save Product** dabana na bhoolein.
+2. Tasveer store ke card par aur product ki detail (card par click karne se khulne wali) screen par dikhti hai.
+3. **⭐ Featured** wala tick lagayein to product store ke sab se upar alag **"⭐ Featured"** hisse mein aata hai — apni sab se achi cheezon ke liye istemal karein.
+4. Har card par **🔥 sold** ki tadaad bhi dikhti hai — ye hamesha **asal approved orders** se khud gini jati hai, aap ko kuch nahi karna.
+
+## FILE products — file wali delivery
+1. Product banate waqt Type = **FILE** chunein.
+2. Form mein neeche **Deliverable File** wala hissa khul jayega — wahan apni file upload karein (PDF, ZIP, RAR, TXT, EPUB, MP3, MP4, PNG, JPG, DOCX — **max 8 MB**).
+3. **Quantity** likh sakte hain (file kitni dafa bikegi) — **khali chhor dein to unlimited** bikegi.
+4. **Save Product** dabayein. (File badalni ho to product **Edit** karke nayi file upload kar dein.)
+5. Buyer payment karega, aap order **Approve** karenge — buyer ko apne **Track Order** page (guest) ya **My Account** (account wala) par **⬇️ Download** button milega.
+6. **Hifazat:** file ka koi public link nahi banta. Download sirf usi buyer ko milta hai jis ka order approved ho aur jis ka phone number + Order ID match kare (ya jo apne account se login ho). Koi aur us link se file nahi le sakta.
+
+## 🎟️ Coupon codes — discount dena
+1. Admin Panel ke **🎟️ Coupon Codes** hisse mein code likhein (maslan `SAVE25`), type chunein — **Percent (%)** ya **Fixed Rs.** — aur value likhein.
+2. Chahein to coupon **sirf ek product** ke liye rakhein, ya **poori store** ke liye. **Usage limit** (kitni dafa chalega) aur **expiry date** bhi rakh sakte hain — khali = unlimited / kabhi expire nahi.
+3. **Create Coupon** dabayein. List mein har coupon ka **used count** nazar aata hai; **Band Karein** se coupon foran band, **Delete** se khatam.
+4. Buyer checkout (guest TID ya wallet) par code likh kar **Apply** dabata hai — discount wahi nazar aata hai aur order mein hamesha ke liye record ho jata hai (Orders list mein 🎟️ ke sath dikhta hai).
+5. **Usage kab gina jata hai:** guest order par aap ke **Approve** karne par; wallet purchase par **usi waqt** (kyunke wallet ki khareed foran final hoti hai). Pending/rejected order par usage nahi gina jata.
+
+## 📢 Announcement bar — offer/news ki patti
+1. **Store Settings** mein **Announcement bar** wale khane mein apna message likhein (maslan: "Eid Sale — SAVE25 se 25% off!") aur **Save Settings** dabayein.
+2. Message store ke **har public page ke sab se upar** ek rangeen patti mein nazar aayega.
+3. Offer khatam ho to khana **khali** karke Save kar dein — patti gayab ho jayegi.
 
 ## Stock kaisy add karein (sirf AUTO products)
 1. **Stock** wale hisse mein product chunein.
@@ -47,18 +74,16 @@
 
 > Buyer ko jawab hamesha isi panel se dein — is tarah poori guftagu ek jagah rehti hai aur buyer ko bhi Track Order page par sab kuch nazar aata hai.
 
-## Buyer ka item kho jaye to? (History se claim)
-Agar koi customer kahe **"mera item kho gaya"** ya **"delivery wali screen network ki wajah se band ho gayi thi"** to ghabrayein nahi — usay bas ye keh dein:
+## Buyer ka item kho jaye to? (Account / Track Order se claim)
+Agar koi customer kahe **"mera item kho gaya"** ya **"delivery wali screen network ki wajah se band ho gayi thi"** to ghabrayein nahi:
 
-1. Store ke **History** page par jayein (upar menu mein **History** hai).
-2. Wahi phone / WhatsApp number likhein jo order karte waqt diya tha — us ke **tamam orders** (purane aur naye) wahan nazar aa jayenge.
-3. Apne approved order ke samne **View / Copy** dabayein, aur **Order ID** (jo list mein usi order ke samne likha hai) dobara likhein — item nazar aa jayega.
-4. **📋 Copy Item** button se item copy karke sambhal lein.
+- **Account wala customer:** wo **My Account** page par login kare — us ke **Mere Orders** mein har order ki delivery **View / Copy** se dobara copy ho jati hai, aur FILE product ki file **Download** button se dobara mil jati hai. **Ab saari history sirf account ke andar hai** — purana phone-number wala History page band ho chuka hai (`/history` likhne par bhi banda seedha My Account par chala jata hai).
+- **Guest (bina account) customer:** wo **Track Order** page par apna **Order ID + phone number** likhe — approved order ki delivery wahi nazar aati hai aur **📋 Copy Item** se copy ho jati hai; FILE product ka **Download** button bhi wahi milta hai.
 
 Aur ye bhi note karein:
 - Checkout par Easypaisa number ke sath bhi **📋 Copy** button hai, taake buyer number ghalat type na kare.
-- Item sirf usi buyer ko milta hai jis ka **phone number aur Order ID dono match** karein — koi doosra banda kisi aur ka item history se nahi le sakta.
-- To customer ko seedha ye ek jumla keh dein: **"Store ke History page par apna wahi number likhein jo order karte waqt diya tha, apna item wahan se dobara copy kar lein."**
+- Item/download sirf usi buyer ko milta hai jis ka **phone number aur Order ID dono match** karein (ya jo apne account se login ho) — koi doosra banda kisi aur ka item nahi le sakta.
+- To customer ko seedha ye keh dein: **"Track Order page par apna Order ID aur number likhein, delivery wahan se dobara copy kar lein — ya apne account mein login kar lein, saare orders wahan hain."**
 
 ## 💰 Wallet system — customer accounts aur fund
 
@@ -72,9 +97,9 @@ Store par ab do tareeqay hain khareedne ke:
 
 ### Add Fund — paisa wallet mein kaisy aata hai
 1. Customer apne **My Account** page par **Add Fund** hisse mein jata hai.
-2. Wo pehle aap ke Easypaisa number par payment bhejta hai, phir website par **amount + TID** submit karta hai — ek **request** ban jati hai jo **PENDING** rehti hai. Is waqt us ke wallet mein paisa **nahi** aata.
-3. Aap Admin Panel ke **💰 Wallet Requests** hisse mein wo request dekhte hain.
-4. Pehle apni **Easypaisa app mein wo TID check karein** — payment asal mein ayi hai ya nahi:
+2. Wo pehle aap ke Easypaisa number par payment bhejta hai, phir website par **teen cheezein** submit karta hai: **Amount + TID + apna Easypaisa Account Name** (jis naam se payment bheji) — ek **request** ban jati hai jo **PENDING** rehti hai. Is waqt us ke wallet mein paisa **nahi** aata.
+3. Aap Admin Panel ke **💰 Wallet Requests** hisse mein wo request dekhte hain — wahan **Sender (Easypaisa Name)** alag column mein nazar aata hai.
+4. Pehle apni **Easypaisa app mein wo TID aur naam check karein** — payment asal mein ayi hai ya nahi, aur bhejne wale ka naam wahi hai jo request mein likha hai:
    - Ayi hai → **Approve** dabayein. Paisa **usi waqt** customer ke wallet mein chala jayega aur us ke ledger mein entry ban jayegi.
    - Nahi ayi → **Reject** kar dein. Wallet mein kuch nahi jayega.
 5. Ek TID sirf **ek dafa** istemal ho sakti hai — system duplicate TID khud rok deta hai.
@@ -98,7 +123,7 @@ Store par ab do tareeqay hain khareedne ke:
 - Har top-up approval, refund aur block **Activity Log** mein bhi record hota hai.
 
 ### Customer ko kya kehna hai
-- Fund wala customer phas jaye to ye keh dein: **"My Account page par Add Fund mein pehle Easypaisa par payment bhejein, phir amount aur TID likh dein — main verify karke approve kar dunga, paisa aap ke wallet mein aa jayega."**
+- Fund wala customer phas jaye to ye keh dein: **"My Account page par Add Fund mein pehle Easypaisa par payment bhejein, phir amount, TID aur apna Easypaisa account name likh dein — main verify karke approve kar dunga, paisa aap ke wallet mein aa jayega."**
 - Wallet se khareeda hua item kho jaye to wo **My Account → Mere Orders → View / Copy** se khud wapas copy kar sakta hai — bilkul History wale tareeqay ki tarah.
 
 ## Settings
