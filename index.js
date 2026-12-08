@@ -49,6 +49,11 @@ function defaultDb() {
     tickets: [], // [{ id, name, phone, orderId, status, messages:[{from,text,ts}], createdAt, updatedAt }]
     sessions: {}, // token -> expiresAt (ms)
     activity: [], // [{ ts, ip, action, detail }] — admin activity log
+    /* ---- Wallet / customer accounts (schema v2, purane data ke sath compatible) ---- */
+    users: [], // [{ id, name, phone, salt, passwordHash, balance, status, createdAt }]
+    userSessions: {}, // token -> { userId, expiresAt }
+    walletRequests: [], // [{ id, userId, name, phone, amount, tid, status, createdAt, decidedAt }]
+    walletTransactions: [], // append-only ledger: [{ id, userId, type, amount, balanceAfter, description, orderId?, requestId?, createdAt }]
   };
 }
 
@@ -86,6 +91,12 @@ async function loadDb() {
   if (!Array.isArray(db.activity)) db.activity = [];
   if (!Array.isArray(db.tickets)) db.tickets = [];
   if (!db.sessions || typeof db.sessions !== "object") db.sessions = {};
+  /* Wallet schema backfill — purani live db.json in keys ke baghair aati hai,
+     defaults lag jate hain; mojooda settings/products/orders/tickets mehfooz. */
+  if (!Array.isArray(db.users)) db.users = [];
+  if (!db.userSessions || typeof db.userSessions !== "object") db.userSessions = {};
+  if (!Array.isArray(db.walletRequests)) db.walletRequests = [];
+  if (!Array.isArray(db.walletTransactions)) db.walletTransactions = [];
   db = seed(db);
   dbCache = db;
   return dbCache;
@@ -168,6 +179,93 @@ function requireAdmin(req, res, next) {
   });
 }
 
+/* ------------------------- Customer accounts ------------------------------
+   Phone number hi account ki pehchan hai. Password scrypt hash mein rehta
+   hai; sessions server-side revocable hain (block par foran khatam).
+   Customer login ka lockout admin wale se ALAG hai (5 fail -> 15 min),
+   aur error hamesha generic — ghalat password, block aur lockout mein
+   koi farq nazar nahi aata. */
+const custLoginFails = new Map(); // ip -> { count, lockedUntil }
+const CUST_GENERIC_LOGIN_ERROR = "Login nahi ho saka — phone number ya password check karke dobara koshish karein.";
+function custLoginLocked(ip) {
+  const rec = custLoginFails.get(ip);
+  return Boolean(rec && rec.lockedUntil && rec.lockedUntil > Date.now());
+}
+function noteCustLoginFail(ip) {
+  const rec = custLoginFails.get(ip) || { count: 0, lockedUntil: 0 };
+  rec.count += 1;
+  if (rec.count >= LOGIN_MAX_FAILS) rec.lockedUntil = Date.now() + LOGIN_LOCK_MS;
+  custLoginFails.set(ip, rec);
+}
+function noteCustLoginSuccess(ip) {
+  custLoginFails.delete(ip);
+}
+/* Auth rate limits — register: har koshish gin kar 10/hour per IP.
+   Login: sirf FAILED koshishein 10/hour per IP (lockout is se pehle bhi
+   kaam karta hai; ye dosri deewaar hai). */
+const registerHits = new Map(); // ip -> [timestamps]
+const loginRateHits = new Map(); // ip -> [timestamps] (sirf failed attempts)
+
+function newUserSession(db, userId) {
+  const token = crypto.randomBytes(32).toString("hex");
+  db.userSessions[token] = { userId, expiresAt: Date.now() + 7 * 24 * 3600 * 1000 };
+  return token;
+}
+async function currentUser(req) {
+  const db = await loadDb();
+  const token = parseCookies(req).ms_user;
+  const rec = token && db.userSessions[token];
+  if (!rec || rec.expiresAt < Date.now()) return null;
+  const user = db.users.find((u) => u.id === rec.userId) || null;
+  if (!user || user.status === "blocked") return null;
+  return user;
+}
+function requireUser(req, res, next) {
+  currentUser(req).then((user) => {
+    if (!user) return res.status(401).json({ error: "Pehle login karein." });
+    req.user = user;
+    next();
+  }).catch(() => res.status(500).json({ error: "Authentication error." }));
+}
+function safeUser(u) {
+  return { id: u.id, name: u.name, phone: u.phone, balance: Number(u.balance || 0), status: u.status || "active", createdAt: u.createdAt };
+}
+function normalizePhone(s) {
+  return String(s == null ? "" : s).replace(/[\s-]/g, "").trim();
+}
+
+/* ------------------------------ Wallet ledger -----------------------------
+   Wallet ki HAR tabdeeli sirf is ek function se hoti hai: balance update
+   aur ledger entry hamesha sath bante hain. Ledger append-only hai — koi
+   route kisi entry ko edit/delete nahi karta. Amounts integer PKR hain;
+   debit par balance kabhi negative nahi jata. */
+function ledgerApply(db, user, type, amount, description, extra) {
+  const amt = Math.round(Number(amount));
+  if (!Number.isFinite(amt) || amt <= 0) return null;
+  if (type === "credit") {
+    user.balance = Number(user.balance || 0) + amt;
+  } else if (type === "debit") {
+    if (Number(user.balance || 0) < amt) return null;
+    user.balance = Number(user.balance || 0) - amt;
+  } else return null;
+  const entry = Object.assign(
+    { id: uid("TXN"), userId: user.id, type, amount: amt, balanceAfter: user.balance, description: String(description || ""), createdAt: Date.now() },
+    extra || {}
+  );
+  db.walletTransactions.unshift(entry);
+  return entry;
+}
+/* Wallet-paid order ka refund — reject/cancel par ek hi jagah se. */
+function refundWalletOrder(db, order) {
+  if (!order || !order.userId || order.refunded) return false;
+  const buyer = db.users.find((u) => u.id === order.userId);
+  if (!buyer) return false;
+  const entry = ledgerApply(db, buyer, "credit", order.price, "Refund: " + order.productName, { orderId: order.id });
+  if (!entry) return false;
+  order.refunded = true;
+  return true;
+}
+
 function stockLeft(db, productId) {
   return (db.stock[productId] || []).filter((s) => !s.used).length;
 }
@@ -215,6 +313,28 @@ const historyHits = new Map(); // ip -> [timestamps]
 
 /* ------------------------------ Public API ------------------------------- */
 app.get("/health", (req, res) => res.json({ ok: true, service: SERVICE, developer: DEVELOPER }));
+
+app.get("/robots.txt", (req, res) => {
+  res.type("text/plain").send(
+    "User-agent: *\n" +
+    "Allow: /\n" +
+    "Disallow: /admin\n" +
+    "Disallow: /account\n" +
+    "Disallow: /api/\n" +
+    "\n" +
+    "Sitemap: " + SITE_URL + "/sitemap.xml\n"
+  );
+});
+
+app.get("/sitemap.xml", (req, res) => {
+  const paths = ["/", "/track", "/history", "/support", "/login", "/register"];
+  const urls = paths.map((p) => "  <url><loc>" + SITE_URL + p + "</loc></url>").join("\n");
+  res.type("application/xml").send(
+    '<?xml version="1.0" encoding="UTF-8"?>\n' +
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' +
+    urls + "\n</urlset>\n"
+  );
+});
 
 app.get("/api/products", async (req, res) => {
   const db = await loadDb();
@@ -303,6 +423,168 @@ app.post("/api/history/reveal", async (req, res) => {
     return res.json({ ok: true, deliveredItem: null, message: "Ye ek MANUAL service order hai jo confirm ho chuka hai — is ki delivery admin khud karega, yahan copy karne ke liye koi item nahi hai." });
   }
   res.json({ ok: true, deliveredItem: order.deliveredItem });
+});
+
+/* --------------------- Customer accounts + wallet -------------------------
+   Guest TID checkout apni jagah barqarar hai — ye us ke UPAR ek izafi
+   system hai: account banao, Easypaisa se wallet mein fund add karo
+   (admin approve karta hai), phir balance se foran khareedo. */
+app.get("/api/auth/me", async (req, res) => {
+  const user = await currentUser(req);
+  if (!user) return res.json({ loggedIn: false });
+  res.json({ loggedIn: true, user: safeUser(user) });
+});
+
+app.post("/api/auth/register", async (req, res) => {
+  const db = await loadDb();
+  const ip = clientIp(req);
+  if (hitsLimited(registerHits, ip, 10, 60 * 60 * 1000)) {
+    return res.status(429).json({ error: "Bohat zyada koshishein ho gayi hain — kuch dair baad dobara try karein." });
+  }
+  hitsNote(registerHits, ip);
+  const name = String((req.body || {}).name || "").trim();
+  const phone = normalizePhone((req.body || {}).phone);
+  const password = String((req.body || {}).password || "");
+  if (name.length < 2 || name.length > 80) return res.status(400).json({ error: "Apna naam sahi likhein (2–80 characters)." });
+  if (!/^\+?\d{10,15}$/.test(phone)) return res.status(400).json({ error: "Sahi phone / WhatsApp number likhein." });
+  if (password.length < 6 || password.length > 128) return res.status(400).json({ error: "Password kam az kam 6 characters ka rakhein." });
+  if (db.users.some((u) => u.phone === phone)) return res.status(409).json({ error: "Is number par pehle se account hai — login karein." });
+  const salt = crypto.randomBytes(16).toString("hex");
+  const user = { id: uid("USR"), name, phone, salt, passwordHash: hashPassword(password, salt), balance: 0, status: "active", createdAt: Date.now() };
+  db.users.push(user);
+  const token = newUserSession(db, user.id);
+  logActivity(db, req, "user.register", user.phone);
+  await saveDb();
+  res.setHeader("Set-Cookie", `ms_user=${token}; ${cookieFlags(req, 7 * 24 * 3600)}`);
+  res.json({ ok: true, user: safeUser(user) });
+});
+
+app.post("/api/auth/login", async (req, res) => {
+  const db = await loadDb();
+  const phone = normalizePhone((req.body || {}).phone);
+  const password = String((req.body || {}).password || "");
+  const ip = clientIp(req);
+  if (hitsLimited(loginRateHits, ip, 10, 60 * 60 * 1000)) {
+    return res.status(429).json({ error: "Bohat zyada login koshishein ho gayi hain — kuch dair baad dobara try karein." });
+  }
+  if (custLoginLocked(ip)) return res.status(401).json({ error: CUST_GENERIC_LOGIN_ERROR });
+  const user = db.users.find((u) => u.phone === phone);
+  // Timing barabar rakhne ke liye user na mile to bhi ek hash banta hai.
+  const candidate = hashPassword(password, user ? user.salt : "00000000000000000000000000000000");
+  const ok = Boolean(user && user.status !== "blocked" && crypto.timingSafeEqual(Buffer.from(candidate, "hex"), Buffer.from(user.passwordHash, "hex")));
+  if (!ok) {
+    noteCustLoginFail(ip);
+    hitsNote(loginRateHits, ip);
+    return res.status(401).json({ error: CUST_GENERIC_LOGIN_ERROR });
+  }
+  noteCustLoginSuccess(ip);
+  const token = newUserSession(db, user.id);
+  logActivity(db, req, "user.login", user.phone);
+  await saveDb();
+  res.setHeader("Set-Cookie", `ms_user=${token}; ${cookieFlags(req, 7 * 24 * 3600)}`);
+  res.json({ ok: true, user: safeUser(user) });
+});
+
+app.post("/api/auth/logout", requireUser, async (req, res) => {
+  const db = await loadDb();
+  const token = parseCookies(req).ms_user;
+  if (token) delete db.userSessions[token];
+  await saveDb();
+  res.setHeader("Set-Cookie", `ms_user=; ${cookieFlags(req, 0)}`);
+  res.json({ ok: true });
+});
+
+app.get("/api/user/overview", requireUser, async (req, res) => {
+  const db = await loadDb();
+  const myOrders = db.orders
+    .filter((o) => o.userId === req.user.id)
+    .slice(0, 100)
+    .map((o) => ({
+      id: o.id, productId: o.productId, productName: o.productName, price: o.price, type: o.type,
+      status: o.status, createdAt: o.createdAt, refunded: Boolean(o.refunded),
+      deliveredItem: o.status === "approved" && o.type === "auto" ? o.deliveredItem : null,
+    }));
+  res.json({
+    user: safeUser(req.user),
+    orders: myOrders,
+    transactions: db.walletTransactions.filter((t) => t.userId === req.user.id).slice(0, 100),
+    walletRequests: db.walletRequests.filter((w) => w.userId === req.user.id).slice(0, 50)
+      .map((w) => ({ id: w.id, amount: w.amount, tid: w.tid, status: w.status, createdAt: w.createdAt })),
+    settings: { easypaisaNumber: db.settings.easypaisaNumber, easypaisaTitle: db.settings.easypaisaTitle },
+  });
+});
+
+/* Account order ka item dobara dekhna/copy karna — bilkul History wale
+   claim ki tarah, magar yahan saboot login session hai aur order sirf
+   apna hi khulta hai. */
+app.post("/api/user/reveal", requireUser, async (req, res) => {
+  const db = await loadDb();
+  const order = db.orders.find((o) => o.id === String((req.body || {}).orderId || "").trim().toUpperCase());
+  if (!order || order.userId !== req.user.id) {
+    return res.status(404).json({ error: "Order nahi mila." });
+  }
+  if (order.status !== "approved") {
+    return res.status(400).json({ error: "Ye order abhi approved nahi hai — delivery sirf approved order ki nazar aati hai." });
+  }
+  if (order.type !== "auto") {
+    return res.json({ ok: true, deliveredItem: null, message: "Ye ek MANUAL service order hai jo confirm ho chuka hai — is ki delivery admin khud karega, yahan copy karne ke liye koi item nahi hai." });
+  }
+  res.json({ ok: true, deliveredItem: order.deliveredItem });
+});
+
+/* Add Fund — user amount + Easypaisa TID bhejta hai, request PENDING rehti
+   hai; paisa wallet mein sirf admin ke approve karne par aata hai. */
+app.post("/api/wallet/request", requireUser, async (req, res) => {
+  const db = await loadDb();
+  const amount = Number((req.body || {}).amount);
+  const tid = String((req.body || {}).tid || "").trim();
+  if (!Number.isInteger(amount) || amount < 1 || amount > 1000000) {
+    return res.status(400).json({ error: "Sahi amount likhein (poora number, Rs. 1 se Rs. 1,000,000 tak)." });
+  }
+  if (tid.length < 5 || tid.length > 80) return res.status(400).json({ error: "Payment ke baad mili hui TID lazmi likhein." });
+  if (db.walletRequests.some((w) => w.tid.toLowerCase() === tid.toLowerCase())) {
+    return res.status(409).json({ error: "Ye TID pehle se submit ho chuki hai." });
+  }
+  const request = { id: uid("WAL"), userId: req.user.id, name: req.user.name, phone: req.user.phone, amount, tid, status: "pending", createdAt: Date.now(), decidedAt: null };
+  db.walletRequests.unshift(request);
+  logActivity(db, req, "wallet.request", request.id + " · " + req.user.phone + " · Rs. " + amount);
+  await saveDb();
+  res.json({ ok: true, requestId: request.id, status: request.status });
+});
+
+/* Wallet se khareed — balance, stock aur order ek hi loadDb/saveDb cycle
+   mein check-and-set hote hain: pehle balance aur stock ki tasdeeq, phir
+   ledger se debit, stock line used, aur order — sab ek sath. */
+app.post("/api/purchase", requireUser, async (req, res) => {
+  const db = await loadDb();
+  const product = db.products.find((p) => p.id === String((req.body || {}).productId || ""));
+  if (!product) return res.status(404).json({ error: "Product nahi mila." });
+  const price = Math.round(Number(product.price));
+  if (Number(req.user.balance || 0) < price) {
+    return res.status(402).json({ error: "Wallet balance kam hai — pehle Add Fund karke balance barhayein." });
+  }
+  let item = null;
+  if (product.type === "auto") {
+    item = (db.stock[product.id] || []).find((s) => !s.used) || null;
+    if (!item) return res.status(409).json({ error: "Ye product abhi out of stock hai." });
+  }
+  const debit = ledgerApply(db, req.user, "debit", price, "Purchase: " + product.name, {});
+  if (!debit) return res.status(402).json({ error: "Wallet balance kam hai — pehle Add Fund karke balance barhayein." });
+  const order = {
+    id: uid("MS"),
+    userId: req.user.id,
+    productId: product.id, productName: product.name, price: product.price, type: product.type,
+    buyerName: req.user.name, buyerPhone: req.user.phone, tid: "WALLET", paymentMethod: "wallet",
+    status: "approved", deliveredItem: null, note: product.type === "auto" ? "Wallet purchase — automatic delivery" : "Wallet purchase — payment confirmed, admin service deliver karega",
+    refunded: false,
+    createdAt: Date.now(), decidedAt: Date.now(),
+  };
+  if (item) { item.used = true; item.orderId = order.id; order.deliveredItem = item.line; }
+  debit.orderId = order.id;
+  db.orders.unshift(order);
+  logActivity(db, req, "purchase.complete", order.id + " · " + req.user.phone + " · Rs. " + price);
+  await saveDb();
+  res.json({ ok: true, order: { id: order.id, productName: order.productName, price: order.price, type: order.type, status: order.status, deliveredItem: order.deliveredItem }, balance: req.user.balance });
 });
 
 /* ------------------------------ Support API ------------------------------ */
@@ -449,7 +731,54 @@ app.get("/api/admin/overview", requireAdmin, async (req, res) => {
     products: db.products.map((p) => ({ ...p, stockLeft: p.type === "auto" ? stockLeft(db, p.id) : null, stockTotal: (db.stock[p.id] || []).length })),
     orders: db.orders.slice(0, 200),
     activity: db.activity.slice(0, 100),
+    users: db.users.map((u) => ({ ...safeUser(u), orderCount: db.orders.filter((o) => o.userId === u.id).length })),
+    walletRequests: db.walletRequests.slice(0, 200),
+    stats: {
+      users: db.users.length,
+      pendingWalletRequests: db.walletRequests.filter((w) => w.status === "pending").length,
+      walletRevenue: db.walletTransactions.filter((t) => t.type === "debit").reduce((n, t) => n + Number(t.amount || 0), 0),
+      pendingOrders: db.orders.filter((o) => o.status === "pending").length,
+    },
   });
+});
+
+/* --------------------------- Admin: Wallet ------------------------------- */
+app.post("/api/admin/wallet/decide", requireAdmin, async (req, res) => {
+  const db = await loadDb();
+  const { requestId, action } = req.body || {};
+  const w = db.walletRequests.find((x) => x.id === requestId);
+  if (!w) return res.status(404).json({ error: "Wallet request nahi mili." });
+  if (w.status !== "pending") return res.status(409).json({ error: "Is request ka faisla pehle ho chuka hai." });
+  const user = db.users.find((u) => u.id === w.userId);
+  if (!user) return res.status(404).json({ error: "Customer account nahi mila." });
+  if (action === "approve") {
+    ledgerApply(db, user, "credit", w.amount, "Wallet top-up approved", { requestId: w.id });
+    w.status = "approved";
+  } else if (action === "reject") {
+    w.status = "rejected";
+  } else {
+    return res.status(400).json({ error: "Unknown action." });
+  }
+  w.decidedAt = Date.now();
+  logActivity(db, req, "wallet." + w.status, w.id + " · " + user.phone + " · Rs. " + w.amount);
+  await saveDb();
+  res.json({ ok: true, status: w.status, balance: user.balance });
+});
+
+app.post("/api/admin/user/status", requireAdmin, async (req, res) => {
+  const db = await loadDb();
+  const { userId, status } = req.body || {};
+  if (status !== "active" && status !== "blocked") return res.status(400).json({ error: "Status sirf 'active' ya 'blocked' ho sakta hai." });
+  const user = db.users.find((u) => u.id === userId);
+  if (!user) return res.status(404).json({ error: "User nahi mila." });
+  user.status = status;
+  if (status === "blocked") {
+    // Block par us ki tamam sessions foran khatam — panel band.
+    Object.keys(db.userSessions).forEach((k) => { if (db.userSessions[k].userId === user.id) delete db.userSessions[k]; });
+  }
+  logActivity(db, req, status === "blocked" ? "user.blocked" : "user.unblocked", user.name + " · " + user.phone);
+  await saveDb();
+  res.json({ ok: true, status: user.status });
 });
 
 app.post("/api/admin/product", requireAdmin, async (req, res) => {
@@ -511,6 +840,18 @@ app.post("/api/admin/order/decide", requireAdmin, async (req, res) => {
   const { orderId, action, note } = req.body || {};
   const order = db.orders.find((o) => o.id === orderId);
   if (!order) return res.status(404).json({ error: "Order nahi mila." });
+  /* Wallet-paid APPROVED order ko bhi cancel kiya ja sakta hai — paisa
+     buyer ke wallet mein auto-refund ho jata hai. (Delivered stock line
+     wapas nahi aati: buyer usay dekh chuka hota hai.) */
+  if (order.status === "approved" && action === "cancel" && order.userId && !order.refunded) {
+    order.status = "cancelled";
+    refundWalletOrder(db, order);
+    if (note) order.note = String(note);
+    order.decidedAt = Date.now();
+    logActivity(db, req, "order.cancelled", order.id + " · " + order.productName + " · wallet refund Rs. " + order.price);
+    await saveDb();
+    return res.json({ ok: true, status: order.status, deliveredItem: order.deliveredItem, refunded: true });
+  }
   if (order.status !== "pending") return res.status(409).json({ error: "Is order ka faisla pehle ho chuka hai." });
   if (action === "approve") {
     if (order.type === "auto") {
@@ -522,8 +863,10 @@ app.post("/api/admin/order/decide", requireAdmin, async (req, res) => {
     order.status = "approved";
   } else if (action === "reject") {
     order.status = "rejected";
+    refundWalletOrder(db, order); // wallet-paid tha to paisa wapas
   } else if (action === "cancel") {
     order.status = "cancelled";
+    refundWalletOrder(db, order); // wallet-paid tha to paisa wapas
   } else {
     return res.status(400).json({ error: "Unknown action." });
   }
@@ -591,12 +934,13 @@ a:hover{text-decoration:underline}
 header{position:sticky;top:0;z-index:40;background:rgba(9,7,18,.78);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-bottom:1px solid rgba(167,139,250,.18);padding:14px 20px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}
 .logo{font-size:23px;font-weight:800;letter-spacing:.6px;color:#fff}
 .logo span{background:linear-gradient(135deg,#a855f7,#e879f9);-webkit-background-clip:text;background-clip:text;color:transparent}
-nav a{margin-left:8px;text-decoration:none;font-weight:700;font-size:14.5px;color:#cfc9ee;padding:7px 13px;border-radius:999px;transition:background .2s,color .2s}
+nav{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;row-gap:4px}
+nav a{margin-left:8px;text-decoration:none;font-weight:700;font-size:14.5px;color:#cfc9ee;padding:7px 13px;border-radius:999px;transition:background .2s,color .2s;white-space:nowrap}
 nav a:hover{background:rgba(139,92,246,.16);color:#fff;text-decoration:none}
 .wrap{max-width:1080px;margin:0 auto;padding:26px 16px 64px}
 .hero{position:relative;overflow:hidden;border-radius:22px;padding:36px 32px;margin:6px 0 4px;background:linear-gradient(135deg,rgba(124,58,237,.26),rgba(217,70,239,.09) 55%,rgba(255,255,255,.03));border:1px solid rgba(167,139,250,.28);box-shadow:0 18px 44px rgba(2,0,12,.45)}
 .hero::after{content:"";position:absolute;width:340px;height:340px;right:-110px;top:-130px;border-radius:50%;background:radial-gradient(circle,rgba(217,70,239,.35),rgba(217,70,239,0) 65%);pointer-events:none}
-.hero h2{position:relative;z-index:1;margin:0 0 10px;font-size:clamp(24px,4.6vw,37px);font-weight:800;line-height:1.16;letter-spacing:-.01em;max-width:640px}
+.hero h1,.hero h2{position:relative;z-index:1;margin:0 0 10px;font-size:clamp(24px,4.6vw,37px);font-weight:800;line-height:1.16;letter-spacing:-.01em;max-width:640px}
 .hero p{position:relative;z-index:1;margin:0;color:#c9c0ef;font-size:16px;line-height:1.6;max-width:620px}
 .cats{display:flex;gap:8px;flex-wrap:wrap;margin:20px 0 16px}
 .chip{border:1px solid rgba(167,139,250,.28);background:rgba(255,255,255,.04);color:#d9d3f5;padding:7px 15px;border-radius:999px;cursor:pointer;font-size:14px;font-weight:600;font-family:inherit;transition:all .2s}
@@ -650,6 +994,9 @@ footer{text-align:center;color:#8d85ad;padding:30px 20px 34px;font-size:13px;bor
 .footer-title{font-weight:800;color:#e9e3ff;font-size:15px;margin-bottom:7px}.footer-sub{color:#a79fc7;margin-bottom:16px}.footer-links{display:flex;justify-content:center;gap:10px;flex-wrap:wrap}.footer-link{display:inline-flex;align-items:center;gap:8px;padding:10px 15px;border-radius:12px;text-decoration:none!important;font-weight:800;border:1px solid rgba(167,139,250,.28);background:rgba(139,92,246,.10);color:#e9ddff!important;transition:transform .18s,border-color .18s,background .18s}.footer-link:hover{transform:translateY(-2px);border-color:rgba(196,181,253,.65);background:rgba(139,92,246,.2)}.footer-link.wa{border-color:rgba(74,222,128,.3);background:rgba(34,197,94,.09);color:#bbf7d0!important}.footer-link.channel{border-color:rgba(96,165,250,.3);background:rgba(59,130,246,.09);color:#bfdbfe!important}.footer-meta{margin-top:16px;color:#71698e;font-size:12px}
 .guide{line-height:1.75;font-size:15px;color:#d5cff2}.guide b{color:#c4b5fd}
 .hidden{display:none}
+.txn{display:flex;justify-content:space-between;gap:10px;padding:9px 2px;border-bottom:1px solid rgba(255,255,255,.06);font-size:14px}
+.txn .plus{color:#4ade80;font-weight:800;white-space:nowrap}.txn .minus{color:#fca5a5;font-weight:800;white-space:nowrap}
+.balcard{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
 .thread{background:rgba(255,255,255,.03);border:1px solid rgba(167,139,250,.18);border-radius:14px;padding:15px;margin:12px 0}
 .tmsg{border-radius:12px;padding:10px 13px;margin:8px 0;font-size:14px;white-space:pre-wrap;word-break:break-word;line-height:1.5}
 .tmsg small{opacity:.75}
@@ -662,15 +1009,26 @@ header{padding:12px 14px}.logo{font-size:20px}nav a{margin-left:2px;padding:6px 
 .wrap{padding:18px 12px 52px}.hero{padding:26px 20px;border-radius:18px}
 .panel{padding:17px;border-radius:16px}
 table{font-size:13px}td,th{padding:7px 6px}
+table{display:block;overflow-x:auto;-webkit-overflow-scrolling:touch}
 .btn{padding:12px 16px}
 }
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 `;
 
-function pageShell(title, storeName, body) {
+const SITE_URL = "https://store.manimode.site";
+const META_KEYWORDS = "MANI STORE, Mani Mode, digital store Pakistan, Easypaisa digital products, buy digital products online Pakistan, auto delivery store";
+const DEFAULT_META_DESC = "MANI STORE by Mani Mode — buy digital products in Pakistan with Easypaisa. Auto delivery on-screen after payment confirmation, wallet top-ups, order tracking, purchase history and support.";
+
+function pageShell(title, storeName, body, opts) {
+  opts = opts || {};
+  const pagePath = opts.path || "/";
+  const canonical = SITE_URL + pagePath;
+  const desc = opts.description || DEFAULT_META_DESC;
+  const robots = opts.robots || "index,follow";
+  const jsonLd = opts.jsonLd ? `<script type="application/ld+json">${JSON.stringify(opts.jsonLd).replace(/</g, "\\u003c")}</script>` : "";
   return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${esc(title)}</title><meta name="theme-color" content="#0a0618"><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%237c3aed'/%3E%3Cstop offset='1' stop-color='%23d946ef'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='100' height='100' rx='24' fill='url(%23g)'/%3E%3Ctext x='50' y='70' font-size='56' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='bold'%3EM%3C/text%3E%3C/svg%3E"><link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;700;800&display=swap" rel="stylesheet"><style>${CSS}</style></head><body>
-<header><div class="logo">${esc(storeName)} <span>✦</span></div><nav><a href="/">Store</a><a href="/track">Track Order</a><a href="/history">History</a><a href="/support">Support</a><a href="/admin">Admin</a></nav></header>
+<title>${esc(title)}</title><meta name="description" content="${esc(desc)}"><meta name="keywords" content="${META_KEYWORDS}"><meta name="robots" content="${robots}"><link rel="canonical" href="${canonical}"><meta property="og:title" content="${esc(title)}"><meta property="og:description" content="${esc(desc)}"><meta property="og:type" content="website"><meta property="og:url" content="${canonical}"><meta property="og:site_name" content="${esc(storeName)}"><meta name="twitter:card" content="summary"><meta name="twitter:title" content="${esc(title)}"><meta name="twitter:description" content="${esc(desc)}"><meta name="theme-color" content="#0a0618"><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%237c3aed'/%3E%3Cstop offset='1' stop-color='%23d946ef'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='100' height='100' rx='24' fill='url(%23g)'/%3E%3Ctext x='50' y='70' font-size='56' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='bold'%3EM%3C/text%3E%3C/svg%3E"><link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;700;800&display=swap" rel="stylesheet"><style>${CSS}</style>${jsonLd}</head><body>
+<header><div class="logo">${esc(storeName)} <span>✦</span></div><nav><a href="/">Store</a><a href="/track">Track Order</a><a href="/history">History</a><a href="/support">Support</a><span id="authNav"></span></nav></header>
 <div class="wrap">${body}</div><footer><div class="footer-title">${esc(storeName)} — By ${DEVELOPER}</div><div class="footer-sub">Need help? Contact our support team or follow our official WhatsApp channel.</div><div class="footer-links"><a class="footer-link wa" href="https://wa.me/923317568033" target="_blank" rel="noopener noreferrer" aria-label="WhatsApp support +923317568033">✆ WhatsApp Support · +923317568033</a><a class="footer-link channel" href="https://whatsapp.com/channel/0029Vb60cZWI1rcauQ1lpn0Y" target="_blank" rel="noopener noreferrer" aria-label="Join ${esc(storeName)} WhatsApp channel">◉ Join WhatsApp Channel</a><a class="footer-link" href="/support">✉ Support Tickets</a><a class="footer-link" href="/history">📜 My History</a></div><div class="footer-meta">Payments via Easypaisa · TID verification by store admin · Official updates on WhatsApp</div></footer><script>
 function copyDone(btn){if(!btn)return;var old=btn.textContent;btn.textContent='Copied ✓';btn.disabled=true;setTimeout(function(){btn.textContent=old;btn.disabled=false;},1600);}
 function copyText(txt,btn){
@@ -678,6 +1036,16 @@ function copyText(txt,btn){
   if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(txt).then(function(){copyDone(btn);},fallback);}else{fallback();}
 }
 function copyEl(id,btn){var el=document.getElementById(id);if(el)copyText(el.textContent.trim(),btn);}
+(function(){
+  var nav=document.getElementById('authNav');if(!nav)return;
+  fetch('/api/auth/me').then(function(r){return r.json();}).then(function(j){
+    if(j&&j.loggedIn&&j.user){
+      nav.innerHTML='<a href="/account" style="background:rgba(34,197,94,.13);border:1px solid rgba(74,222,128,.4);color:#bbf7d0">💰 Rs. '+Number(j.user.balance||0)+'</a><a href="/account">My Account</a>';
+    }else{
+      nav.innerHTML='<a href="/login">Login</a><a href="/login#register">Register</a>';
+    }
+  }).catch(function(){});
+})();
 </script></body></html>`;
 }
 
@@ -697,8 +1065,10 @@ app.get("/", async (req, res) => {
     </div>`;
   }).join("");
   const body = `
-    <section class="hero"><h2>Digital products, delivered automatically after payment confirmation.</h2>
-    <p>Pay with Easypaisa, submit your TID, and track your order here — auto products are delivered on-screen as soon as the admin confirms your payment.</p></section>
+    <section class="hero"><h1>Digital products, delivered automatically after payment confirmation.</h1>
+    <p>Pay with Easypaisa, submit your TID, and track your order here — auto products are delivered on-screen as soon as the admin confirms your payment.</p>
+    <p style="margin-top:16px;position:relative;z-index:1"><a class="btn" href="/login" id="heroFundBtn" style="display:inline-block;text-decoration:none">＋ Add Fund</a> <a class="btn ghost" href="/login" id="heroAcctBtn" style="display:inline-block;text-decoration:none">Login / Sign Up</a></p></section>
+    <div id="walletStrip"></div>
     <div class="cats"><button class="chip on" onclick="filterCat(this,'')">All</button>${cats.map((c) => `<button class="chip" onclick="filterCat(this,'${esc(c).replace(/'/g, "\\'")}')">${esc(c)}</button>`).join("")}</div>
     <div class="grid" id="grid">${cards || "<p>No products yet.</p>"}</div>
     <div class="modal" id="buyModal"><div class="box">
@@ -710,11 +1080,33 @@ app.get("/", async (req, res) => {
       <label>Easypaisa TID</label><input id="bTid" placeholder="e.g. 12345678901">
       <button class="btn" id="buySubmit">Submit Order</button>
       <button class="btn ghost" onclick="closeBuy()">Cancel</button>
+      <div id="walletBox" style="margin-top:14px"></div>
     </div></div>
     <script>
-      let buyId=null;
+      let buyId=null,buyPrice=0;
       function filterCat(el,cat){document.querySelectorAll('.chip').forEach(c=>c.classList.remove('on'));el.classList.add('on');document.querySelectorAll('#grid .card').forEach(card=>{card.style.display=(!cat||card.dataset.cat===cat)?'':'none';});}
-      function openBuy(id,name,price){buyId=id;document.getElementById('buyTitle').textContent=name;document.getElementById('buyAmount').textContent='Rs. '+price;document.getElementById('buyMsg').innerHTML='';document.getElementById('buyModal').classList.add('open');}
+      function openBuy(id,name,price){buyId=id;buyPrice=price;document.getElementById('buyTitle').textContent=name;document.getElementById('buyAmount').textContent='Rs. '+price;document.getElementById('buyMsg').innerHTML='';document.getElementById('buyModal').classList.add('open');loadWalletBox();}
+      async function loadWalletBox(){
+        const box=document.getElementById('walletBox');box.innerHTML='';
+        try{
+          const r=await fetch('/api/auth/me');const j=await r.json();
+          if(j&&j.loggedIn){
+            box.innerHTML='<div class="paybox" style="background:rgba(139,92,246,.08);border-color:rgba(167,139,250,.4)"><b style="color:#c4b5fd">💰 Wallet se khareedein</b><br>Aap ka balance: <b>Rs. '+Number(j.user.balance||0)+'</b><br><small>Balance se payment foran kat jayegi aur AUTO product usi waqt yahin deliver ho jayega — TID ki zaroorat nahi.</small><br><button type="button" class="btn" style="margin-top:8px" onclick="buyWithWallet()">Wallet Se Buy Karein</button> <span id="walletMsg"></span></div>';
+          }else{
+            box.innerHTML='<p style="color:#8fa1c7;font-size:14px">Account hai to <a href="/login">login</a> karke wallet balance se foran bhi khareed sakte hain — ya upar TID wala tareeqa use karein.</p>';
+          }
+        }catch(e){}
+      }
+      async function buyWithWallet(){
+        const m=document.getElementById('walletMsg');
+        const r=await fetch('/api/purchase',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({productId:buyId})});
+        const j=await r.json();
+        if(!r.ok){m.innerHTML='<span style="color:#fca5a5">'+j.error+(r.status===402?' <a href="/account">Add Fund karein →</a>':'')+'</span>';return;}
+        const msg=document.getElementById('buyMsg');
+        if(j.order.type==='auto'){msg.innerHTML='<div class="msg ok">Wallet se khareed ho gayi! Order ID: <b>'+j.order.id+'</b></div><p>Your delivery:</p><div class="delivered" id="walletItem"></div><button class="btn small" style="margin-top:8px" onclick="copyEl(\\'walletItem\\',this)">📋 Copy Item</button><p style="color:#8fa1c7;font-size:14px">Item baad mein bhi <a href="/account">My Account</a> aur <a href="/history">History</a> se copy kar sakte hain. Naya balance: <b>Rs. '+j.balance+'</b></p>';document.getElementById('walletItem').textContent=j.order.deliveredItem||'';}
+        else{msg.innerHTML='<div class="msg ok">Wallet se order confirm ho gaya! Order ID: <b>'+j.order.id+'</b><br>Admin jald service deliver karega. Naya balance: <b>Rs. '+j.balance+'</b></div>';}
+        document.getElementById('walletBox').innerHTML='';
+      }
       function closeBuy(){document.getElementById('buyModal').classList.remove('open');}
       document.getElementById('buySubmit').onclick=async()=>{
         const body={productId:buyId,buyerName:document.getElementById('bName').value,buyerPhone:document.getElementById('bPhone').value,tid:document.getElementById('bTid').value};
@@ -725,8 +1117,33 @@ app.get("/", async (req, res) => {
         msg.innerHTML='<div class="msg ok">Order lag gaya! Aap ka Order ID: <b>'+j.orderId+'</b><br>Ye ID sambhal lein — <a href="/track">Track Order</a> page par ID aur apne phone number se delivery check karein. Admin ke approve karte hi auto product yahin nazar aayega.</div>';
         document.getElementById('buySubmit').disabled=true;
       };
+      (async()=>{
+        function escS(s){const d=document.createElement('div');d.textContent=s==null?'':s;return d.innerHTML;}
+        try{
+          const r=await fetch('/api/auth/me');const j=await r.json();
+          const strip=document.getElementById('walletStrip');
+          if(j&&j.loggedIn){
+            document.getElementById('heroFundBtn').href='/account#funds';
+            const hb=document.getElementById('heroAcctBtn');hb.href='/account';hb.textContent='My Account';
+            strip.innerHTML='<div class="panel balcard" style="margin-top:16px"><div><small style="color:#a79fd0;font-weight:700;letter-spacing:.06em">💰 WALLET BALANCE</small><div class="price" style="font-size:30px">Rs. '+Number(j.user.balance||0)+'</div><div style="color:#8fa1c7;font-size:14px">'+escS(j.user.name)+' — wallet se kisi bhi product par Buy Now dabayein, paisa balance se kat jayega.</div></div><a class="btn" href="/account#funds" style="text-decoration:none">＋ Add Fund</a></div>';
+          }else{
+            strip.innerHTML='<div class="panel" style="margin-top:16px"><b>New here?</b> <span style="color:#c9c0ef">Free account banayein — wallet mein fund add karein aur balance se foran khareedein, baghair har dafa TID likhe.</span> <a href="/login#register">Create Account →</a></div>';
+          }
+        }catch(e){}
+      })();
     </script>`;
-  res.send(pageShell(db.settings.storeName + " — Digital Store", db.settings.storeName, body));
+  const jsonLd = {
+    "@context": "https://schema.org",
+    "@type": "Store",
+    name: db.settings.storeName,
+    url: SITE_URL + "/",
+    description: DEFAULT_META_DESC,
+    brand: { "@type": "Brand", name: DEVELOPER },
+    founder: { "@type": "Organization", name: DEVELOPER },
+    currenciesAccepted: "PKR",
+    paymentAccepted: "Easypaisa",
+  };
+  res.send(pageShell(db.settings.storeName + " — Digital Products, Delivered Automatically | By " + DEVELOPER, db.settings.storeName, body, { path: "/", jsonLd }));
 });
 
 app.get("/support", async (req, res) => {
@@ -754,7 +1171,7 @@ app.get("/support", async (req, res) => {
         document.getElementById('supSend').disabled=true;
       };
     </script>`;
-  res.send(pageShell("Support — " + db.settings.storeName, db.settings.storeName, body));
+  res.send(pageShell("Support — " + db.settings.storeName + " | By " + DEVELOPER, db.settings.storeName, body, { path: "/support", description: "MANI STORE support — send a message about your payment, delivery or order and get help from the store admin." }));
 });
 
 app.get("/track", async (req, res) => {
@@ -777,7 +1194,7 @@ app.get("/track", async (req, res) => {
         if(!r.ok){out.innerHTML='<div class="msg err">'+j.error+'</div>';return;}
         let h='<p><b>'+j.productName+'</b> — Rs. '+j.price+'<br>Status: <span class="status st-'+j.status+'">'+j.status.toUpperCase()+'</span></p>';
         if(j.status==='pending')h+='<p style="color:#8fa1c7">Aap ki TID verify ho rahi hai. Admin ke approve karte hi delivery yahin nazar aayegi.</p>';
-        if(j.status==='approved'&&j.type==='auto')h+='<p>Your delivery:</p><div class="delivered" id="trackItem">'+esc(j.deliveredItem||'')+'</div><button class="btn small" style="margin-top:8px" onclick="copyEl(\'trackItem\',this)">📋 Copy Item</button>';
+        if(j.status==='approved'&&j.type==='auto')h+='<p>Your delivery:</p><div class="delivered" id="trackItem">'+esc(j.deliveredItem||'')+'</div><button class="btn small" style="margin-top:8px" onclick="copyEl(\\'trackItem\\',this)">📋 Copy Item</button>';
         if(j.status==='approved'&&j.type==='manual')h+='<div class="msg ok">Order confirmed! Admin jald aap se rabta karke service deliver karega.${wa ? " Support WhatsApp: " + esc(wa) : ""}</div>';
         if(j.note)h+='<p>Note: '+j.note+'</p>';
         if(j.status==='rejected'||j.status==='cancelled')h+='<p style="color:#ff9a9a">Ye order '+j.status+' ho gaya hai. Masla ho to support se rabta karein.</p>';
@@ -800,7 +1217,7 @@ app.get("/track", async (req, res) => {
       }
       function esc(s){const d=document.createElement('div');d.textContent=s==null?'':s;return d.innerHTML;}
     </script>`;
-  res.send(pageShell("Track Order — " + db.settings.storeName, db.settings.storeName, body));
+  res.send(pageShell("Track Your Order — " + db.settings.storeName + " | By " + DEVELOPER, db.settings.storeName, body, { path: "/track", description: "Track your MANI STORE order — enter your Order ID and phone number to see your delivery status and delivered item." }));
 });
 
 app.get("/history", async (req, res) => {
@@ -855,7 +1272,132 @@ app.get("/history", async (req, res) => {
       }
       function esc(s){const d=document.createElement('div');d.textContent=s==null?'':s;return d.innerHTML;}
     </script>`;
-  res.send(pageShell("My History — " + db.settings.storeName, db.settings.storeName, body));
+  res.send(pageShell("My Purchase History — " + db.settings.storeName + " | By " + DEVELOPER, db.settings.storeName, body, { path: "/history", description: "Your MANI STORE purchase history — view your past orders and copy your delivered items anytime, even if you lost the delivery screen." }));
+});
+
+async function renderAuthPage(req, res, mode) {
+  const db = await loadDb();
+  const body = `
+    <div class="panel" style="max-width:520px;margin:24px auto"><h2 style="margin-top:0">Welcome to ${esc(db.settings.storeName)}</h2><h3 style="margin-top:0;color:#c4b5fd">👤 Customer Account</h3>
+    <p style="color:#8fa1c7">Account se aap wallet mein fund add karke balance se foran khareed sakte hain. Bina account ke bhi Easypaisa TID se order ho jata hai — account sirf wallet ke liye hai.</p>
+    <div class="cats"><button class="chip on" id="loginTab" onclick="tab('login')">Login</button><button class="chip" id="regTab" onclick="tab('register')">Create Account</button></div>
+    <div id="authMsg"></div>
+    <div id="loginForm">
+      <label>Phone / WhatsApp number</label><input id="lPhone" autocomplete="tel" placeholder="03XX-XXXXXXX">
+      <label>Password</label><input id="lPass" type="password" autocomplete="current-password">
+      <button class="btn" onclick="submitLogin()">Login</button>
+    </div>
+    <div id="regForm" class="hidden">
+      <label>Aap ka naam</label><input id="rName" autocomplete="name">
+      <label>Phone / WhatsApp number (yehi aap ki pehchan hai)</label><input id="rPhone" autocomplete="tel" placeholder="03XX-XXXXXXX">
+      <label>Password (kam az kam 6 characters)</label><input id="rPass" type="password" autocomplete="new-password">
+      <button class="btn" onclick="submitRegister()">Create Account</button>
+    </div>
+    <p style="margin-top:14px"><a href="/">← Store par wapas</a></p></div>
+    <script>
+      function tab(t){document.getElementById('loginForm').classList.toggle('hidden',t!=='login');document.getElementById('regForm').classList.toggle('hidden',t!=='register');document.getElementById('loginTab').classList.toggle('on',t==='login');document.getElementById('regTab').classList.toggle('on',t==='register');document.getElementById('authMsg').innerHTML='';}
+      if(location.hash==='#register'||location.pathname==='/register')tab('register');
+      async function send(url,body){const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||'Error');return j;}
+      async function submitLogin(){try{await send('/api/auth/login',{phone:document.getElementById('lPhone').value,password:document.getElementById('lPass').value});location.href='/account';}catch(e){document.getElementById('authMsg').innerHTML='<div class="msg err">'+e.message+'</div>';}}
+      async function submitRegister(){try{await send('/api/auth/register',{name:document.getElementById('rName').value,phone:document.getElementById('rPhone').value,password:document.getElementById('rPass').value});location.href='/account';}catch(e){document.getElementById('authMsg').innerHTML='<div class="msg err">'+e.message+'</div>';}}
+      fetch('/api/auth/me').then(r=>r.json()).then(j=>{if(j&&j.loggedIn)location.href='/account';}).catch(()=>{});
+    </script>`;
+  if (mode === "register") {
+    res.send(pageShell("Create Account — " + db.settings.storeName + " | By " + DEVELOPER, db.settings.storeName, body, { path: "/register", description: "Create your free MANI STORE account — top up your wallet with Easypaisa and buy digital products with instant auto delivery after confirmation." }));
+  } else {
+    res.send(pageShell("Login — " + db.settings.storeName + " | By " + DEVELOPER, db.settings.storeName, body, { path: "/login", description: "Login to your MANI STORE account to top up your wallet, add funds and buy digital products with instant auto delivery." }));
+  }
+}
+
+app.get("/login", (req, res) => renderAuthPage(req, res, "login"));
+app.get("/register", (req, res) => renderAuthPage(req, res, "register"));
+
+app.get("/account", async (req, res) => {
+  const db = await loadDb();
+  const body = `
+    <div id="acctGate" class="panel hidden"><h3 style="margin-top:0">👤 Login Lazmi Hai</h3>
+    <p style="color:#8fa1c7">Apna wallet aur orders dekhne ke liye pehle login karein.</p>
+    <a class="btn" href="/login">Login / Register</a></div>
+    <div id="acctBox" class="hidden">
+      <section class="hero"><h2 id="accWelcome">Welcome</h2><p>Wallet recharge karein, phir kisi bhi service par Buy Now dabayein — amount automatically balance se deduct hoga aur AUTO delivery foran screen par mil jayegi.</p></section>
+      <div class="panel balcard"><div><small style="color:#a79fd0;font-weight:700;letter-spacing:.06em">💰 WALLET BALANCE</small><div class="price" id="accBalance" style="font-size:32px">Rs. 0</div><div id="accWho" style="color:#8fa1c7;font-size:14px"></div></div>
+      <div><a class="btn" href="#funds">＋ Add Fund</a> <button class="btn ghost" onclick="logoutUser()">Logout</button></div></div>
+      <div class="panel" id="funds"><h3 style="margin-top:0">＋ Add Fund — Wallet Mein Paisa Dalein</h3>
+        <div class="paybox">Pehle Easypaisa par payment bhejein:<br>Number: <b id="accPayNum">${esc(db.settings.easypaisaNumber)}</b> <button type="button" class="btn small" onclick="copyEl('accPayNum',this)">📋 Copy</button><br>Account Title: <b>${esc(db.settings.easypaisaTitle)}</b><br><small>Payment ke baad mili hui <b>TID</b> neeche amount ke sath submit karein. Admin TID verify karke approve karega to paisa aap ke wallet mein aa jayega — personal Easypaisa par auto-detection nahi hota.</small></div>
+        <div id="fundMsg"></div>
+        <label>Amount (Rs.)</label><input id="fundAmount" type="number" min="1" step="1" placeholder="e.g. 500">
+        <label>Easypaisa TID</label><input id="fundTid" placeholder="Payment ke baad mili hui TID">
+        <button class="btn" onclick="requestFunds()">Submit Request</button>
+        <h4 style="margin:20px 0 6px">Meri Fund Requests</h4><div id="accRequests"></div>
+      </div>
+      <div class="panel"><h3 style="margin-top:0">🛒 Services — Wallet Se Khareedein</h3><div id="accBuyMsg"></div><div class="grid" id="accServices"></div></div>
+      <div class="panel"><h3 style="margin-top:0">🧾 Mere Orders</h3><div id="accOrders"></div>
+        <p style="color:#8fa1c7;font-size:14px">Bina account wale (guest TID) orders yahan nahi aate — wo <a href="/history">History page</a> par phone number se milte hain.</p></div>
+      <div class="panel"><h3 style="margin-top:0">📒 Wallet Ledger</h3><div id="accLedger"></div></div>
+    </div>
+    <script>
+      function esc(s){const d=document.createElement('div');d.textContent=s==null?'':s;return d.innerHTML;}
+      async function api(url,body){const r=await fetch(url,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});const j=await r.json().catch(()=>({}));if(!r.ok){const e=new Error(j.error||'Error');e.status=r.status;throw e;}return j;}
+      function stBadge(st,type){
+        if(st==='pending')return '<span class="status st-pending">PENDING</span>';
+        if(st==='approved')return type==='auto'?'<span class="status st-approved">DELIVERED</span>':'<span class="status st-approved">CONFIRMED</span>';
+        if(st==='rejected')return '<span class="status st-rejected">REJECTED</span>';
+        if(st==='cancelled')return '<span class="status st-cancelled">CANCELLED</span>';
+        return esc(String(st).toUpperCase());
+      }
+      async function refresh(){
+        let d;
+        try{d=await api('/api/user/overview');}
+        catch(e){document.getElementById('acctGate').classList.remove('hidden');document.getElementById('acctBox').classList.add('hidden');return;}
+        document.getElementById('acctGate').classList.add('hidden');
+        document.getElementById('acctBox').classList.remove('hidden');
+        document.getElementById('accBalance').textContent='Rs. '+Number(d.user.balance||0);
+        document.getElementById('accWho').textContent=d.user.name+' · '+d.user.phone;
+        document.getElementById('accWelcome').textContent='Welcome, '+d.user.name;
+        loadServices();
+        document.getElementById('accRequests').innerHTML=d.walletRequests.length?d.walletRequests.map(w=>'<div class="txn"><span>Rs. '+w.amount+' · TID '+esc(w.tid)+'<br><small>'+new Date(w.createdAt).toLocaleString()+'</small></span>'+stBadge(w.status)+'</div>').join(''):'<p style="color:#8fa1c7">Abhi koi fund request nahi.</p>';
+        document.getElementById('accOrders').innerHTML=d.orders.length?'<table><tr><th>Order</th><th>Product</th><th>Price</th><th>Status</th><th></th></tr>'+d.orders.map(o=>'<tr><td>'+o.id+'<br><small>'+new Date(o.createdAt).toLocaleString()+'</small></td><td>'+esc(o.productName)+'</td><td>Rs. '+o.price+'</td><td>'+stBadge(o.status,o.type)+(o.refunded?'<br><small>Refunded to wallet</small>':'')+'</td><td>'+(o.status==='approved'&&o.type==='auto'?'<button class="btn small" onclick="revealOrder(\\''+o.id+'\\',this)">View / Copy</button><div id="acc-rev-'+o.id+'" style="margin-top:6px"></div>':'')+'</td></tr>').join('')+'</table>':'<p style="color:#8fa1c7">Abhi koi order nahi — store se wallet se khareedein, order yahan aa jayega.</p>';
+        document.getElementById('accLedger').innerHTML=d.transactions.length?d.transactions.map(t=>'<div class="txn"><span>'+esc(t.description)+'<br><small>'+new Date(t.createdAt).toLocaleString()+' · Balance: Rs. '+t.balanceAfter+'</small></span><span class="'+(t.type==='credit'?'plus':'minus')+'">'+(t.type==='credit'?'+':'−')+' Rs. '+t.amount+'</span></div>').join(''):'<p style="color:#8fa1c7">Abhi wallet mein koi movement nahi.</p>';
+      }
+      async function revealOrder(id,btn){
+        const out=document.getElementById('acc-rev-'+id);
+        try{
+          const j=await api('/api/user/reveal',{orderId:id});
+          if(j.deliveredItem){out.innerHTML='<div class="delivered" id="acc-item-'+id+'"></div><button class="btn small" style="margin-top:6px" onclick="copyEl(\\'acc-item-'+id+'\\',this)">📋 Copy Item</button>';document.getElementById('acc-item-'+id).textContent=j.deliveredItem;}
+          else{out.innerHTML='<div class="msg ok">'+esc(j.message||'')+'</div>';}
+        }catch(e){out.innerHTML='<div class="msg err">'+esc(e.message)+'</div>';}
+      }
+      async function requestFunds(){
+        const out=document.getElementById('fundMsg');
+        try{
+          const j=await api('/api/wallet/request',{amount:Number(document.getElementById('fundAmount').value),tid:document.getElementById('fundTid').value});
+          out.innerHTML='<div class="msg ok">Request bhej di gayi ('+j.requestId+') — admin ke approve karte hi paisa wallet mein aa jayega.</div>';
+          document.getElementById('fundAmount').value='';document.getElementById('fundTid').value='';
+          await refresh();
+        }catch(e){out.innerHTML='<div class="msg err">'+esc(e.message)+'</div>';}
+      }
+      async function loadServices(){
+        try{
+          const r=await fetch('/api/products');const j=await r.json();
+          document.getElementById('accServices').innerHTML=(j.products||[]).map(function(p){
+            const out=p.type==='auto'&&p.stock<=0;
+            return '<div class="card"><div class="cat">'+esc(p.category)+' · '+(p.type==='auto'?'Auto Delivery':'Manual Service')+'</div><h3>'+esc(p.name)+'</h3><div class="desc">'+esc(p.description||'')+'</div><div class="price">Rs. '+p.price+'</div>'+(p.type==='auto'?'<div class="stock '+(out?'out':'')+'">'+(out?'Out of stock':p.stock+' available')+'</div>':'<div class="stock">Service — delivered by admin</div>')+'<button class="btn" '+(out?'disabled':'')+' onclick="buyService(\\''+p.id+'\\')">'+(out?'Out of Stock':'Buy with Wallet')+'</button></div>';
+          }).join('')||'<p style="color:#8fa1c7">Abhi koi service nahi.</p>';
+        }catch(e){}
+      }
+      async function buyService(id){
+        const out=document.getElementById('accBuyMsg');
+        try{
+          const j=await api('/api/purchase',{productId:id});
+          if(j.order.type==='auto'){out.innerHTML='<div class="msg ok">Khareed ho gayi! Order '+j.order.id+' — naya balance Rs. '+j.balance+'</div><p>Your delivery:</p><div class="delivered" id="accBuyItem"></div><button class="btn small" style="margin-top:8px" onclick="copyEl(\\'accBuyItem\\',this)">📋 Copy Item</button>';document.getElementById('accBuyItem').textContent=j.order.deliveredItem||'';}
+          else{out.innerHTML='<div class="msg ok">Order confirm ho gaya! Order '+j.order.id+' — admin jald service deliver karega. Naya balance: Rs. '+j.balance+'</div>';}
+          await refresh();
+        }catch(e){out.innerHTML='<div class="msg err">'+esc(e.message)+(e.status===402?' <a href="#funds">Add Fund karein →</a>':'')+'</div>';}
+      }
+      async function logoutUser(){try{await api('/api/auth/logout',{});}catch(e){}location.href='/';}
+      refresh();
+    </script>`;
+  res.send(pageShell("My Account — " + db.settings.storeName + " | By " + DEVELOPER, db.settings.storeName, body, { path: "/account", robots: "noindex,nofollow", description: "Your MANI STORE account — wallet balance, add funds, your orders and wallet ledger." }));
 });
 
 app.get("/admin", async (req, res) => {
@@ -872,6 +1414,7 @@ app.get("/admin", async (req, res) => {
       <h2 style="margin:6px 0">Admin Panel</h2><button class="btn ghost small" onclick="logout()">Logout</button>
     </div>
     <div id="pMsg"></div>
+    <div class="panel" id="adminStats" style="display:flex;gap:30px;flex-wrap:wrap"></div>
     <div class="panel"><h3 style="margin-top:0">📦 Products</h3><div id="prodList"></div>
       <h4>Add / Edit Product</h4>
       <input type="hidden" id="pId">
@@ -892,6 +1435,14 @@ app.get("/admin", async (req, res) => {
       <div id="stockOut" style="margin-top:10px"></div>
     </div>
     <div class="panel"><h3 style="margin-top:0">🧾 Orders</h3><div id="orderList"></div></div>
+    <div class="panel"><h3 style="margin-top:0">💰 Wallet Requests (Add Fund)</h3>
+      <p style="color:#8fa1c7;font-size:14px">Customers wallet mein paisa dalne ke liye Easypaisa TID bhejte hain. Pehle apni Easypaisa app mein TID check karein — payment asal mein ayi ho to <b>Approve</b> dabayein, paisa usi waqt customer ke wallet mein chala jayega. Na ayi ho to <b>Reject</b>.</p>
+      <div id="walletReqList"></div>
+    </div>
+    <div class="panel"><h3 style="margin-top:0">👥 Customers (Accounts)</h3>
+      <p style="color:#8fa1c7;font-size:14px">Registered customers ki list — balance aur orders ke sath. Koi customer ghalat harkat kare to <b>Block</b> kar dein: wo login nahi kar sakega aur us ki sessions foran band ho jayengi.</p>
+      <div id="userList"></div>
+    </div>
     <div class="panel"><h3 style="margin-top:0">🎧 Support Messages</h3>
       <p style="color:#8fa1c7;font-size:14px">Buyers ke support messages yahan aate hain — naye sab se upar, <b>OPEN</b> wale highlighted hain. Ticket khol kar reply karein: aap ka jawab buyer ko us ke <b>Track Order</b> page par usi conversation mein nazar aayega. Masla hal ho jaye to <b>Mark Resolved</b> kar dein.</p>
       <div id="ticketList"></div>
@@ -924,6 +1475,9 @@ app.get("/admin", async (req, res) => {
       <p><b>Step 4 — Order approve karein:</b> Buyer Easypaisa par payment karke TID deta hai. Orders wale hisse mein us ki TID apni Easypaisa app mein check karein — payment mil jaye to <b>Approve</b> dabayein: AUTO product ki stock line usi waqt buyer ko us ke Track Order page par nazar aa jayegi. Payment na mili ho to <b>Reject</b> kar dein.</p>
       <p><b>Note:</b> Easypaisa personal account par payment ka koi auto-pata nahi chalta — TID verify karna admin ka kaam hai. Yahi is system ka imandari wala tareeqa hai.</p>
       <p><b>Support messages:</b> Buyer store ke <b>Support</b> page se message bhejta hai. Wo messages panel ke <b>Support Messages</b> hisse mein aate hain — ticket khol kar wahi se reply karein, buyer ko jawab us ke Track Order page par nazar aayega. Masla hal ho jaye to ticket <b>Resolved</b> kar dein; buyer dobara likhe to ticket khud open ho jata hai.</p>
+      <p><b>💰 Wallet system:</b> Customer chahe to <b>account</b> bana sakta hai (naam + phone + password). Wo Easypaisa par payment karke <b>Add Fund</b> request bhejta hai — wo requests panel ke <b>Wallet Requests</b> hisse mein aati hain. Pehle apni Easypaisa app mein TID lazmi check karein: payment ayi ho to <b>Approve</b> — paisa usi waqt us ke wallet mein chala jayega; na ayi ho to <b>Reject</b>. Customer phir wallet balance se foran khareed sakta hai — AUTO product usi waqt deliver ho jata hai, TID ki zaroorat nahi parti.</p>
+      <p><b>Refund:</b> Wallet se bane order ko <b>Cancel</b> karein to paisa khud-ba-khud customer ke wallet mein wapas chala jata hai (ledger mein "Refund" entry ban jati hai). Guest (TID wale) orders par refund is system se nahi hota — un ka paisa aap khud wapas bhejte hain.</p>
+      <p><b>Customers:</b> <b>Customers</b> hisse mein har registered customer ka balance aur orders nazar aate hain. Ghalat harkat par <b>Block</b> kar dein — wo login nahi kar sakega.</p>
       <p><b>🔐 Security note:</b> Admin password lamba aur mushkil rakhein aur <b>kisi ko na dein</b> — na dost ko, na customer ko. Waqt par <b>Activity Log</b> dekhte rahein: wahan har login aur har action record hota hai, koi aur panel chalaye to foran nazar aa jayega. Zara sa bhi shak ho to pehle <b>Log Out All Sessions</b> dabayein, phir <b>password change</b> kar dein.</p>
     </div>
   </div>
@@ -953,8 +1507,11 @@ app.get("/admin", async (req, res) => {
       $('setName').value=o.settings.storeName;$('setNum').value=o.settings.easypaisaNumber;$('setTitle').value=o.settings.easypaisaTitle;$('setWa').value=o.settings.supportWhatsApp||'';
       $('prodList').innerHTML=products.length?'<table><tr><th>Name</th><th>Cat</th><th>Price</th><th>Type</th><th>Stock</th><th></th></tr>'+products.map(p=>'<tr><td>'+esc(p.name)+'</td><td>'+esc(p.category)+'</td><td>Rs. '+p.price+'</td><td>'+p.type+'</td><td>'+(p.type==='auto'?p.stockLeft+' / '+p.stockTotal:'—')+'</td><td><button class="btn ghost small" onclick="editP(\\''+p.id+'\\')">Edit</button> <button class="btn danger small" onclick="delP(\\''+p.id+'\\')">Delete</button></td></tr>').join('')+'</table>':'<p>No products yet.</p>';
       $('sProduct').innerHTML=products.filter(p=>p.type==='auto').map(p=>'<option value="'+p.id+'">'+esc(p.name)+' (stock: '+p.stockLeft+')</option>').join('')||'<option value="">No AUTO products</option>';
-      $('orderList').innerHTML=o.orders.length?'<table><tr><th>Order</th><th>Product</th><th>Buyer</th><th>TID</th><th>Status</th><th>Action</th></tr>'+o.orders.map(od=>'<tr><td>'+od.id+'<br><small>'+new Date(od.createdAt).toLocaleString()+'</small></td><td>'+esc(od.productName)+'<br>Rs. '+od.price+'</td><td>'+esc(od.buyerName)+'<br>'+esc(od.buyerPhone)+'</td><td>'+esc(od.tid)+'</td><td><span class="status st-'+od.status+'">'+od.status.toUpperCase()+'</span>'+(od.deliveredItem?'<br><small>Delivered: '+esc(od.deliveredItem)+'</small>':'')+'</td><td>'+(od.status==='pending'?'<button class="btn small" onclick="decide(\\''+od.id+'\\',\\'approve\\')">Approve</button> <button class="btn danger small" onclick="decide(\\''+od.id+'\\',\\'reject\\')">Reject</button> <button class="btn ghost small" onclick="decide(\\''+od.id+'\\',\\'cancel\\')">Cancel</button>':'')+'</td></tr>').join('')+'</table>':'<p>No orders yet.</p>';
+      $('orderList').innerHTML=o.orders.length?'<table><tr><th>Order</th><th>Product</th><th>Buyer</th><th>TID</th><th>Status</th><th>Action</th></tr>'+o.orders.map(od=>'<tr><td>'+od.id+'<br><small>'+new Date(od.createdAt).toLocaleString()+'</small></td><td>'+esc(od.productName)+'<br>Rs. '+od.price+'</td><td>'+esc(od.buyerName)+'<br>'+esc(od.buyerPhone)+'</td><td>'+(od.userId?'💰 WALLET<br>':'')+esc(od.tid)+'</td><td><span class="status st-'+od.status+'">'+od.status.toUpperCase()+'</span>'+(od.deliveredItem?'<br><small>Delivered: '+esc(od.deliveredItem)+'</small>':'')+(od.refunded?'<br><small>Wallet refund ho gaya</small>':'')+'</td><td>'+(od.status==='pending'?'<button class="btn small" onclick="decide(\\''+od.id+'\\',\\'approve\\')">Approve</button> <button class="btn danger small" onclick="decide(\\''+od.id+'\\',\\'reject\\')">Reject</button> <button class="btn ghost small" onclick="decide(\\''+od.id+'\\',\\'cancel\\')">Cancel</button>':(od.userId&&od.status==='approved'&&!od.refunded?'<button class=\"btn danger small" onclick="decide(\\''+od.id+'\\',\\'cancel\\')">Cancel + Refund</button>':''))+'</td></tr>').join('')+'</table>':'<p>No orders yet.</p>';
       $('activityList').innerHTML=o.activity&&o.activity.length?'<table><tr><th>Time</th><th>Action</th><th>Detail</th><th>IP</th></tr>'+o.activity.map(a=>'<tr><td><small>'+new Date(a.ts).toLocaleString()+'</small></td><td>'+esc(a.action)+'</td><td>'+esc(a.detail)+'</td><td><small>'+esc(a.ip)+'</small></td></tr>').join('')+'</table>':'<p>Abhi koi activity nahi.</p>';
+      if(o.stats){$('adminStats').innerHTML='<div><small style="color:#a79fd0;font-weight:700;letter-spacing:.06em">REGISTERED CUSTOMERS</small><div class="price" style="font-size:28px">'+o.stats.users+'</div></div><div><small style="color:#a79fd0;font-weight:700;letter-spacing:.06em">PENDING FUND REQUESTS</small><div class="price" style="font-size:28px">'+o.stats.pendingWalletRequests+'</div></div><div><small style="color:#a79fd0;font-weight:700;letter-spacing:.06em">PENDING ORDERS</small><div class="price" style="font-size:28px">'+o.stats.pendingOrders+'</div></div><div><small style="color:#a79fd0;font-weight:700;letter-spacing:.06em">WALLET SALES</small><div class="price" style="font-size:28px">Rs. '+o.stats.walletRevenue+'</div></div>';}
+      $('walletReqList').innerHTML=(o.walletRequests||[]).length?'<table><tr><th>Request</th><th>Customer</th><th>Amount</th><th>TID</th><th>Status</th><th>Action</th></tr>'+o.walletRequests.map(w=>'<tr><td>'+w.id+'<br><small>'+new Date(w.createdAt).toLocaleString()+'</small></td><td>'+esc(w.name)+'<br><small>'+esc(w.phone)+'</small></td><td>Rs. '+w.amount+'</td><td>'+esc(w.tid)+'</td><td><span class="status st-'+w.status+'">'+w.status.toUpperCase()+'</span></td><td>'+(w.status==='pending'?'<button class="btn small" onclick="decideWallet(\\''+w.id+'\\',\\'approve\\')">Approve</button> <button class="btn danger small" onclick="decideWallet(\\''+w.id+'\\',\\'reject\\')">Reject</button>':'')+'</td></tr>').join('')+'</table>':'<p>Abhi koi wallet request nahi.</p>';
+      $('userList').innerHTML=(o.users||[]).length?'<table><tr><th>Customer</th><th>Phone</th><th>Balance</th><th>Orders</th><th>Joined</th><th>Status</th><th></th></tr>'+o.users.map(u=>'<tr><td>'+esc(u.name)+'</td><td>'+esc(u.phone)+'</td><td>Rs. '+u.balance+'</td><td>'+u.orderCount+'</td><td><small>'+new Date(u.createdAt).toLocaleString()+'</small></td><td>'+(u.status==='blocked'?'<span class="status st-rejected">BLOCKED</span>':'<span class="status st-approved">ACTIVE</span>')+'</td><td><button class="btn ghost small" onclick="setUserStatus(\\''+u.id+'\\',\\''+(u.status==='blocked'?'active':'blocked')+'\\')">'+(u.status==='blocked'?'Unblock':'Block')+'</button></td></tr>').join('')+'</table>':'<p>Abhi koi registered customer nahi.</p>';
     }
     function editP(id){const p=products.find(x=>x.id===id);if(!p)return;$('pId').value=p.id;$('pName').value=p.name;$('pCat').value=p.category;$('pPrice').value=p.price;$('pType').value=p.type;$('pDesc').value=p.description||'';window.scrollTo({top:0,behavior:'smooth'});}
     function clearForm(){['pId','pName','pCat','pPrice','pDesc'].forEach(i=>$(i).value='');}
@@ -963,6 +1520,8 @@ app.get("/admin", async (req, res) => {
     async function addStock(){try{const j=await api('/api/admin/stock',{productId:$('sProduct').value,lines:$('sLines').value});$('stockOut').innerHTML='<div class="msg ok">'+j.added+' lines add ho gayi. Ab stock bacha: '+j.stockLeft+'</div>';$('sLines').value='';await refresh();}catch(e){$('stockOut').innerHTML='<div class="msg err">'+esc(e.message)+'</div>';}}
     async function viewStock(){try{const j=await api('/api/admin/stock/'+$('sProduct').value);$('stockOut').innerHTML='<p>Total: '+j.total+' · Bacha: '+j.left+'</p>'+j.items.map(s=>'<div>'+(s.used?'✅':'🟢')+' '+esc(s.line)+(s.used?' → '+s.orderId:'')+'</div>').join('');}catch(e){$('stockOut').innerHTML='<div class="msg err">'+esc(e.message)+'</div>';}}
     async function decide(id,action){try{await api('/api/admin/order/decide',{orderId:id,action});await refresh();}catch(e){$('pMsg').innerHTML='<div class="msg err">'+esc(e.message)+'</div>';}}
+    async function decideWallet(id,action){try{const j=await api('/api/admin/wallet/decide',{requestId:id,action});$('pMsg').innerHTML='<div class="msg ok">Wallet request '+j.status+' — customer balance ab Rs. '+j.balance+'</div>';await refresh();}catch(e){$('pMsg').innerHTML='<div class="msg err">'+esc(e.message)+'</div>';}}
+    async function setUserStatus(id,status){try{await api('/api/admin/user/status',{userId:id,status});$('pMsg').innerHTML='<div class="msg ok">Customer '+status+' kar diya gaya.</div>';await refresh();}catch(e){$('pMsg').innerHTML='<div class="msg err">'+esc(e.message)+'</div>';}}
     async function saveSettings(){try{await api('/api/admin/settings',{storeName:$('setName').value,easypaisaNumber:$('setNum').value,easypaisaTitle:$('setTitle').value,supportWhatsApp:$('setWa').value});$('pMsg').innerHTML='<div class="msg ok">Settings save ho gayi.</div>';}catch(e){$('pMsg').innerHTML='<div class="msg err">'+esc(e.message)+'</div>';}}
     async function changePassword(){try{await api('/api/admin/change-password',{currentPassword:$('cpCur').value,newPassword:$('cpNew').value});$('pMsg').innerHTML='<div class="msg ok">Password change ho gaya.</div>';$('cpCur').value='';$('cpNew').value='';await refresh();}catch(e){$('pMsg').innerHTML='<div class="msg err">'+esc(e.message)+'</div>';}}
     async function logoutAll(){if(!confirm('Baqi tamam sessions khatam kar dein? Sirf ye wala browser login rahega.'))return;try{const j=await api('/api/admin/logout-all',{});$('pMsg').innerHTML='<div class="msg ok">'+j.revoked+' session(s) khatam ho gaye.</div>';await refresh();}catch(e){$('pMsg').innerHTML='<div class="msg err">'+esc(e.message)+'</div>';}}
@@ -988,7 +1547,7 @@ app.get("/admin", async (req, res) => {
     async function ticketStatus(id,status){try{await api('/api/admin/support/status',{ticketId:id,status});await loadTickets();openTicket(id);}catch(e){$('pMsg').innerHTML='<div class="msg err">'+esc(e.message)+'</div>';}}
     init();
   </script>`;
-  res.send(pageShell("Admin — " + db.settings.storeName, db.settings.storeName, body));
+  res.send(pageShell("Admin — " + db.settings.storeName + " | By " + DEVELOPER, db.settings.storeName, body, { path: "/admin", robots: "noindex,nofollow" }));
 });
 
 if (require.main === module) {
