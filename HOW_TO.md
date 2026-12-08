@@ -46,6 +46,19 @@
 
 > Buyer ko jawab hamesha isi panel se dein — is tarah poori guftagu ek jagah rehti hai aur buyer ko bhi Track Order page par sab kuch nazar aata hai.
 
+## Buyer ka item kho jaye to? (History se claim)
+Agar koi customer kahe **"mera item kho gaya"** ya **"delivery wali screen network ki wajah se band ho gayi thi"** to ghabrayein nahi — usay bas ye keh dein:
+
+1. Store ke **History** page par jayein (upar menu mein **History** hai).
+2. Wahi phone / WhatsApp number likhein jo order karte waqt diya tha — us ke **tamam orders** (purane aur naye) wahan nazar aa jayenge.
+3. Apne approved order ke samne **View / Copy** dabayein, aur **Order ID** (jo list mein usi order ke samne likha hai) dobara likhein — item nazar aa jayega.
+4. **📋 Copy Item** button se item copy karke sambhal lein.
+
+Aur ye bhi note karein:
+- Checkout par Easypaisa number ke sath bhi **📋 Copy** button hai, taake buyer number ghalat type na kare.
+- Item sirf usi buyer ko milta hai jis ka **phone number aur Order ID dono match** karein — koi doosra banda kisi aur ka item history se nahi le sakta.
+- To customer ko seedha ye ek jumla keh dein: **"Store ke History page par apna wahi number likhein jo order karte waqt diya tha, apna item wahan se dobara copy kar lein."**
+
 ## Settings
 - **Store Settings** mein store ka naam, Easypaisa number, account title aur support WhatsApp number kabhi bhi badal sakte hain.
 
