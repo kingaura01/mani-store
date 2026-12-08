@@ -1,0 +1,634 @@
+const express = require("express");
+const fs = require("fs");
+const path = require("path");
+const crypto = require("crypto");
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+const DEVELOPER = "Mani Mode";
+const SERVICE = "mani-store";
+
+app.use(express.json({ limit: "256kb" }));
+app.use(express.urlencoded({ extended: false, limit: "256kb" }));
+
+function esc(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function uid(prefix) {
+  return prefix + "-" + crypto.randomBytes(4).toString("hex").toUpperCase();
+}
+
+/* ------------------------------- Storage ---------------------------------
+   One JSON document for the whole store.
+   - Vercel Blob when BLOB_READ_WRITE_TOKEN is set (survives serverless).
+   - Local data/db.json otherwise (local dev / Railway).
+   ------------------------------------------------------------------------- */
+const USE_BLOB = Boolean(process.env.BLOB_READ_WRITE_TOKEN);
+let blob = null;
+if (USE_BLOB) blob = require("@vercel/blob");
+const DATA_DIR = path.join(__dirname, "data");
+const DB_FILE = path.join(DATA_DIR, "db.json");
+const BLOB_PATH = "mani-store/db.json";
+if (!USE_BLOB) fs.mkdirSync(DATA_DIR, { recursive: true });
+
+function defaultDb() {
+  return {
+    settings: {
+      storeName: "MANI STORE",
+      easypaisaNumber: "03440217404",
+      easypaisaTitle: "Suleman",
+      supportWhatsApp: "",
+      adminSalt: null,
+      adminHash: null,
+    },
+    products: [],
+    stock: {}, // productId -> [{ line, used, orderId }]
+    orders: [],
+    sessions: {}, // token -> expiresAt (ms)
+    activity: [], // [{ ts, ip, action, detail }] — admin activity log
+  };
+}
+
+function seed(db) {
+  if (db.products.length) return db;
+  const autoId = uid("PROD");
+  const manId = uid("PROD");
+  db.products.push(
+    { id: autoId, name: "DEMO — Auto Delivery Product (delete me)", category: "Demo", price: 100, type: "auto", description: "Sample auto-delivery product. Admin: add your own stock lines, or delete this from the panel.", createdAt: Date.now() },
+    { id: manId, name: "DEMO — Manual Service (delete me)", category: "Demo", price: 500, type: "manual", description: "Sample manual service. After payment approval the buyer is told the order is confirmed and you fulfil it by hand.", createdAt: Date.now() }
+  );
+  db.stock[autoId] = ["DEMO-CODE-001", "DEMO-CODE-002", "DEMO-CODE-003"].map((line) => ({ line, used: false, orderId: null }));
+  db.stock[manId] = [];
+  return db;
+}
+
+let dbCache = null;
+let writeChain = Promise.resolve();
+
+async function loadDb() {
+  if (dbCache) return dbCache;
+  let db = null;
+  try {
+    if (USE_BLOB) {
+      const { blobs } = await blob.list({ prefix: BLOB_PATH, limit: 1 });
+      if (blobs.length) {
+        const res = await fetch(blobs[0].url);
+        if (res.ok) db = await res.json();
+      }
+    } else if (fs.existsSync(DB_FILE)) {
+      db = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
+    }
+  } catch (e) { /* fall through to fresh db */ }
+  if (!db || typeof db !== "object" || !db.settings) db = defaultDb();
+  if (!Array.isArray(db.activity)) db.activity = [];
+  if (!db.sessions || typeof db.sessions !== "object") db.sessions = {};
+  db = seed(db);
+  dbCache = db;
+  return dbCache;
+}
+
+function saveDb() {
+  writeChain = writeChain.then(async () => {
+    const snapshot = JSON.stringify(dbCache, null, 2);
+    if (USE_BLOB) {
+      await blob.put(BLOB_PATH, snapshot, { access: "public", addRandomSuffix: false, allowOverwrite: true, contentType: "application/json" });
+    } else {
+      fs.writeFileSync(DB_FILE, snapshot);
+    }
+  }).catch((e) => console.error("saveDb failed:", e.message));
+  return writeChain;
+}
+
+/* --------------------------------- Auth ---------------------------------- */
+function hashPassword(password, salt) {
+  return crypto.scryptSync(String(password), salt, 64).toString("hex");
+}
+function parseCookies(req) {
+  const out = {};
+  String(req.headers.cookie || "").split(";").forEach((part) => {
+    const i = part.indexOf("=");
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  });
+  return out;
+}
+function clientIp(req) {
+  return String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "unknown").split(",")[0].trim();
+}
+function cookieFlags(req, maxAgeSecs) {
+  const https = req.headers["x-forwarded-proto"] === "https" || (req.socket && req.socket.encrypted);
+  return `HttpOnly; Path=/; Max-Age=${maxAgeSecs}; SameSite=Lax${https ? "; Secure" : ""}`;
+}
+/* Activity log — har admin action record hota hai taake owner ko pata chal
+   sakay ke panel mein kab, kahan se, kya hua. */
+function logActivity(db, req, action, detail) {
+  db.activity.unshift({ ts: Date.now(), ip: req ? clientIp(req) : "-", action, detail: String(detail || "") });
+  if (db.activity.length > 500) db.activity.length = 500;
+}
+/* Login rate limiting — 5 ghalat koshishon par 15 minute ka lockout (per IP).
+   Error message hamesha generic rehta hai: ghalat password aur lockout mein
+   koi farq nazar nahi aata. */
+const LOGIN_MAX_FAILS = 5;
+const LOGIN_LOCK_MS = 15 * 60 * 1000;
+const loginFails = new Map(); // ip -> { count, lockedUntil }
+const GENERIC_LOGIN_ERROR = "Login nahi ho saka — password check karke dobara koshish karein.";
+function loginLocked(ip) {
+  const rec = loginFails.get(ip);
+  return Boolean(rec && rec.lockedUntil && rec.lockedUntil > Date.now());
+}
+function noteLoginFail(ip) {
+  const rec = loginFails.get(ip) || { count: 0, lockedUntil: 0 };
+  rec.count += 1;
+  if (rec.count >= LOGIN_MAX_FAILS) rec.lockedUntil = Date.now() + LOGIN_LOCK_MS;
+  loginFails.set(ip, rec);
+}
+function noteLoginSuccess(ip) {
+  loginFails.delete(ip);
+}
+function newSession(db) {
+  const token = crypto.randomBytes(32).toString("hex");
+  db.sessions[token] = Date.now() + 7 * 24 * 3600 * 1000;
+  return token;
+}
+async function isAdmin(req) {
+  const db = await loadDb();
+  const token = parseCookies(req).ms_admin;
+  if (!token) return false;
+  const exp = db.sessions[token];
+  if (!exp || exp < Date.now()) return false;
+  return true;
+}
+function requireAdmin(req, res, next) {
+  isAdmin(req).then((ok) => {
+    if (!ok) return res.status(401).json({ error: "Admin login required." });
+    next();
+  });
+}
+
+function stockLeft(db, productId) {
+  return (db.stock[productId] || []).filter((s) => !s.used).length;
+}
+function publicProduct(db, p) {
+  return { id: p.id, name: p.name, category: p.category, price: p.price, type: p.type, description: p.description, stock: p.type === "auto" ? stockLeft(db, p.id) : null };
+}
+
+/* ------------------------------ Public API ------------------------------- */
+app.get("/health", (req, res) => res.json({ ok: true, service: SERVICE, developer: DEVELOPER }));
+
+app.get("/api/products", async (req, res) => {
+  const db = await loadDb();
+  res.json({ store: db.settings.storeName, products: db.products.map((p) => publicProduct(db, p)) });
+});
+
+app.post("/api/order", async (req, res) => {
+  const db = await loadDb();
+  const { productId, buyerName, buyerPhone, tid } = req.body || {};
+  const product = db.products.find((p) => p.id === productId);
+  if (!product) return res.status(404).json({ error: "Product not found." });
+  if (!buyerName || !String(buyerName).trim()) return res.status(400).json({ error: "Apna naam likhein." });
+  if (!buyerPhone || !String(buyerPhone).trim()) return res.status(400).json({ error: "Apna phone / WhatsApp number likhein." });
+  if (!tid || !String(tid).trim()) return res.status(400).json({ error: "Easypaisa TID lazmi hai — payment ke baad mili hui TID likhein." });
+  if (product.type === "auto" && stockLeft(db, product.id) <= 0) {
+    return res.status(409).json({ error: "Ye product abhi out of stock hai." });
+  }
+  const order = {
+    id: uid("MS"),
+    productId: product.id, productName: product.name, price: product.price, type: product.type,
+    buyerName: String(buyerName).trim(), buyerPhone: String(buyerPhone).trim(), tid: String(tid).trim(),
+    status: "pending", deliveredItem: null, note: "",
+    createdAt: Date.now(), decidedAt: null,
+  };
+  db.orders.unshift(order);
+  await saveDb();
+  res.json({ ok: true, orderId: order.id });
+});
+
+app.post("/api/track", async (req, res) => {
+  const db = await loadDb();
+  const { orderId, phone } = req.body || {};
+  const order = db.orders.find((o) => o.id === String(orderId || "").trim().toUpperCase());
+  if (!order || order.buyerPhone !== String(phone || "").trim()) {
+    return res.status(404).json({ error: "Order nahi mila — Order ID aur wahi phone number likhein jo order karte waqt diya tha." });
+  }
+  res.json({
+    id: order.id, productName: order.productName, price: order.price, type: order.type,
+    status: order.status, note: order.note || "",
+    deliveredItem: order.status === "approved" && order.type === "auto" ? order.deliveredItem : null,
+    createdAt: order.createdAt,
+  });
+});
+
+/* ------------------------------ Admin API -------------------------------- */
+app.get("/api/admin/status", async (req, res) => {
+  const db = await loadDb();
+  res.json({ setupNeeded: !db.settings.adminHash, loggedIn: await isAdmin(req) });
+});
+
+app.post("/api/admin/setup", async (req, res) => {
+  const db = await loadDb();
+  if (db.settings.adminHash) return res.status(409).json({ error: "Admin password pehle se set hai — login karein." });
+  const { password } = req.body || {};
+  if (!password || String(password).length < 6) return res.status(400).json({ error: "Password kam az kam 6 characters ka rakhein." });
+  db.settings.adminSalt = crypto.randomBytes(16).toString("hex");
+  db.settings.adminHash = hashPassword(password, db.settings.adminSalt);
+  logActivity(db, req, "admin.setup", "Admin password pehli dafa set hua");
+  await saveDb();
+  res.json({ ok: true });
+});
+
+app.post("/api/admin/login", async (req, res) => {
+  const db = await loadDb();
+  const { password } = req.body || {};
+  if (!db.settings.adminHash) return res.status(409).json({ error: "Pehle admin password set karein." });
+  const ip = clientIp(req);
+  if (loginLocked(ip)) {
+    logActivity(db, req, "login.failed", "Lockout ke doran login koshish");
+    await saveDb();
+    return res.status(401).json({ error: GENERIC_LOGIN_ERROR });
+  }
+  const attempt = hashPassword(password || "", db.settings.adminSalt);
+  const ok = crypto.timingSafeEqual(Buffer.from(attempt, "hex"), Buffer.from(db.settings.adminHash, "hex"));
+  if (!ok) {
+    noteLoginFail(ip);
+    logActivity(db, req, "login.failed", "Ghalat password se login koshish");
+    await saveDb();
+    return res.status(401).json({ error: GENERIC_LOGIN_ERROR });
+  }
+  noteLoginSuccess(ip);
+  const token = newSession(db);
+  logActivity(db, req, "login.success", "Admin login");
+  await saveDb();
+  res.setHeader("Set-Cookie", `ms_admin=${token}; ${cookieFlags(req, 7 * 24 * 3600)}`);
+  res.json({ ok: true });
+});
+
+app.post("/api/admin/logout", requireAdmin, async (req, res) => {
+  const db = await loadDb();
+  const token = parseCookies(req).ms_admin;
+  if (token) delete db.sessions[token];
+  await saveDb();
+  res.setHeader("Set-Cookie", `ms_admin=; ${cookieFlags(req, 0)}`);
+  res.json({ ok: true });
+});
+
+app.post("/api/admin/change-password", requireAdmin, async (req, res) => {
+  const db = await loadDb();
+  const { currentPassword, newPassword } = req.body || {};
+  if (!newPassword || String(newPassword).length < 6) return res.status(400).json({ error: "Naya password kam az kam 6 characters ka rakhein." });
+  const attempt = hashPassword(currentPassword || "", db.settings.adminSalt);
+  const ok = crypto.timingSafeEqual(Buffer.from(attempt, "hex"), Buffer.from(db.settings.adminHash, "hex"));
+  if (!ok) return res.status(401).json({ error: "Mojooda password ghalat hai." });
+  db.settings.adminSalt = crypto.randomBytes(16).toString("hex");
+  db.settings.adminHash = hashPassword(newPassword, db.settings.adminSalt);
+  logActivity(db, req, "password.changed", "Admin password change hua");
+  await saveDb();
+  res.json({ ok: true });
+});
+
+/* Saari sessions khatam — sirf is browser ko ek fresh session milta hai.
+   Shak ho ke koi aur panel chala raha hai to yehi recovery lever hai. */
+app.post("/api/admin/logout-all", requireAdmin, async (req, res) => {
+  const db = await loadDb();
+  const revoked = Object.keys(db.sessions).length;
+  db.sessions = {};
+  const token = newSession(db);
+  logActivity(db, req, "sessions.revoked", revoked + " session(s) khatam, fresh login jari");
+  await saveDb();
+  res.setHeader("Set-Cookie", `ms_admin=${token}; ${cookieFlags(req, 7 * 24 * 3600)}`);
+  res.json({ ok: true, revoked });
+});
+
+app.get("/api/admin/overview", requireAdmin, async (req, res) => {
+  const db = await loadDb();
+  res.json({
+    settings: { storeName: db.settings.storeName, easypaisaNumber: db.settings.easypaisaNumber, easypaisaTitle: db.settings.easypaisaTitle, supportWhatsApp: db.settings.supportWhatsApp },
+    products: db.products.map((p) => ({ ...p, stockLeft: p.type === "auto" ? stockLeft(db, p.id) : null, stockTotal: (db.stock[p.id] || []).length })),
+    orders: db.orders.slice(0, 200),
+    activity: db.activity.slice(0, 100),
+  });
+});
+
+app.post("/api/admin/product", requireAdmin, async (req, res) => {
+  const db = await loadDb();
+  const { id, name, category, price, description, type } = req.body || {};
+  if (!name || !String(name).trim()) return res.status(400).json({ error: "Product ka naam lazmi hai." });
+  const priceNum = Number(price);
+  if (!Number.isFinite(priceNum) || priceNum < 0) return res.status(400).json({ error: "Sahi price likhein (sirf number)." });
+  const ptype = type === "manual" ? "manual" : "auto";
+  if (id) {
+    const p = db.products.find((x) => x.id === id);
+    if (!p) return res.status(404).json({ error: "Product nahi mila." });
+    p.name = String(name).trim(); p.category = String(category || "General").trim() || "General";
+    p.price = priceNum; p.description = String(description || ""); p.type = ptype;
+    logActivity(db, req, "product.edit", p.name + " (Rs. " + p.price + ")");
+  } else {
+    const p = { id: uid("PROD"), name: String(name).trim(), category: String(category || "General").trim() || "General", price: priceNum, description: String(description || ""), type: ptype, createdAt: Date.now() };
+    db.products.push(p);
+    if (!db.stock[p.id]) db.stock[p.id] = [];
+    logActivity(db, req, "product.create", p.name + " (Rs. " + p.price + ", " + p.type + ")");
+  }
+  await saveDb();
+  res.json({ ok: true });
+});
+
+app.post("/api/admin/product/delete", requireAdmin, async (req, res) => {
+  const db = await loadDb();
+  const { id } = req.body || {};
+  const victim = db.products.find((p) => p.id === id);
+  db.products = db.products.filter((p) => p.id !== id);
+  delete db.stock[id];
+  logActivity(db, req, "product.delete", victim ? victim.name : id);
+  await saveDb();
+  res.json({ ok: true });
+});
+
+app.post("/api/admin/stock", requireAdmin, async (req, res) => {
+  const db = await loadDb();
+  const { productId, lines } = req.body || {};
+  const product = db.products.find((p) => p.id === productId);
+  if (!product) return res.status(404).json({ error: "Product nahi mila." });
+  const newLines = String(lines || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  if (!newLines.length) return res.status(400).json({ error: "Kam az kam ek stock line likhein." });
+  if (!db.stock[productId]) db.stock[productId] = [];
+  newLines.forEach((line) => db.stock[productId].push({ line, used: false, orderId: null }));
+  logActivity(db, req, "stock.add", product.name + " mein " + newLines.length + " lines add huin");
+  await saveDb();
+  res.json({ ok: true, added: newLines.length, stockLeft: stockLeft(db, productId) });
+});
+
+app.get("/api/admin/stock/:productId", requireAdmin, async (req, res) => {
+  const db = await loadDb();
+  const items = db.stock[req.params.productId] || [];
+  res.json({ total: items.length, left: items.filter((s) => !s.used).length, items: items.map((s) => ({ line: s.line, used: s.used, orderId: s.orderId })) });
+});
+
+app.post("/api/admin/order/decide", requireAdmin, async (req, res) => {
+  const db = await loadDb();
+  const { orderId, action, note } = req.body || {};
+  const order = db.orders.find((o) => o.id === orderId);
+  if (!order) return res.status(404).json({ error: "Order nahi mila." });
+  if (order.status !== "pending") return res.status(409).json({ error: "Is order ka faisla pehle ho chuka hai." });
+  if (action === "approve") {
+    if (order.type === "auto") {
+      const item = (db.stock[order.productId] || []).find((s) => !s.used);
+      if (!item) return res.status(409).json({ error: "Stock khatam ho gaya hai — pehle stock add karein, ya order cancel karein." });
+      item.used = true; item.orderId = order.id;
+      order.deliveredItem = item.line;
+    }
+    order.status = "approved";
+  } else if (action === "reject") {
+    order.status = "rejected";
+  } else if (action === "cancel") {
+    order.status = "cancelled";
+  } else {
+    return res.status(400).json({ error: "Unknown action." });
+  }
+  if (note) order.note = String(note);
+  order.decidedAt = Date.now();
+  logActivity(db, req, "order." + order.status, order.id + " · " + order.productName + " · " + order.buyerPhone);
+  await saveDb();
+  res.json({ ok: true, status: order.status, deliveredItem: order.deliveredItem });
+});
+
+app.post("/api/admin/settings", requireAdmin, async (req, res) => {
+  const db = await loadDb();
+  const { storeName, easypaisaNumber, easypaisaTitle, supportWhatsApp } = req.body || {};
+  if (storeName) db.settings.storeName = String(storeName).trim();
+  if (easypaisaNumber) db.settings.easypaisaNumber = String(easypaisaNumber).trim();
+  if (easypaisaTitle !== undefined) db.settings.easypaisaTitle = String(easypaisaTitle).trim();
+  if (supportWhatsApp !== undefined) db.settings.supportWhatsApp = String(supportWhatsApp).trim();
+  logActivity(db, req, "settings.changed", "Store settings update huin");
+  await saveDb();
+  res.json({ ok: true });
+});
+
+/* --------------------------------- Pages --------------------------------- */
+const CSS = `
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;background:#0b0e17;color:#e8eaf2}
+a{color:#8ab4ff}header{background:linear-gradient(135deg,#121a30,#0b0e17);border-bottom:1px solid #22304f;padding:18px 20px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}
+.logo{font-size:24px;font-weight:800;letter-spacing:1px}.logo span{color:#f5b942}
+nav a{margin-left:16px;text-decoration:none;font-weight:600}
+.wrap{max-width:1080px;margin:0 auto;padding:22px 16px 60px}
+.cats{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0}
+.chip{border:1px solid #2b3a5f;background:#131b31;color:#cfd8f2;padding:6px 14px;border-radius:999px;cursor:pointer;font-size:14px}
+.chip.on{background:#f5b942;color:#14100a;border-color:#f5b942;font-weight:700}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:16px}
+.card{background:#121828;border:1px solid #22304f;border-radius:14px;padding:18px;display:flex;flex-direction:column;gap:8px}
+.card h3{margin:0;font-size:17px}.cat{font-size:12px;color:#8fa1c7;text-transform:uppercase;letter-spacing:1px}
+.price{font-size:20px;font-weight:800;color:#f5b942}
+.stock{font-size:13px;color:#7ee2a0}.stock.out{color:#ff8a8a}
+.desc{font-size:14px;color:#aeb9d4;white-space:pre-wrap}
+.btn{background:#f5b942;color:#14100a;border:0;border-radius:10px;padding:11px 18px;font-weight:800;cursor:pointer;font-size:15px}
+.btn:disabled{background:#3a4358;color:#8fa1c7;cursor:not-allowed}
+.btn.ghost{background:transparent;color:#e8eaf2;border:1px solid #2b3a5f}
+.btn.danger{background:#c0392b;color:#fff}.btn.small{padding:7px 12px;font-size:13px}
+input,textarea,select{width:100%;background:#0d1220;border:1px solid #2b3a5f;color:#e8eaf2;border-radius:10px;padding:11px 12px;font-size:15px;margin:6px 0 12px}
+label{font-size:13px;color:#8fa1c7;font-weight:600}
+.panel{background:#121828;border:1px solid #22304f;border-radius:14px;padding:20px;margin:18px 0}
+.modal{position:fixed;inset:0;background:rgba(3,5,10,.75);display:none;align-items:center;justify-content:center;padding:16px;z-index:50}
+.modal.open{display:flex}.modal .box{background:#121828;border:1px solid #2b3a5f;border-radius:16px;max-width:480px;width:100%;padding:22px;max-height:92vh;overflow:auto}
+.paybox{background:#0d1a12;border:1px solid #1f5136;border-radius:12px;padding:14px;margin:10px 0;font-size:15px}
+.paybox b{color:#7ee2a0}
+.status{font-weight:800;padding:4px 10px;border-radius:999px;font-size:12px}
+.st-pending{background:#4a3a10;color:#ffd76a}.st-approved{background:#123f24;color:#7ee2a0}.st-rejected,.st-cancelled{background:#4a1616;color:#ff9a9a}
+table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px solid #22304f;padding:8px;text-align:left;vertical-align:top}
+.delivered{background:#0d1a12;border:1px dashed #1f5136;border-radius:10px;padding:12px;word-break:break-all;font-size:16px}
+.msg{padding:10px 14px;border-radius:10px;margin:10px 0;font-size:14px}.msg.err{background:#4a1616;color:#ffb3b3}.msg.ok{background:#123f24;color:#a7f3c4}
+footer{text-align:center;color:#5f6f92;padding:26px;font-size:13px}
+.guide{line-height:1.75;font-size:15px;color:#cfd8f2}.guide b{color:#f5b942}
+.hidden{display:none}
+`;
+
+function pageShell(title, storeName, body) {
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${esc(title)}</title><style>${CSS}</style></head><body>
+<header><div class="logo">${esc(storeName)} <span>✦</span></div><nav><a href="/">Store</a><a href="/track">Track Order</a><a href="/admin">Admin</a></nav></header>
+<div class="wrap">${body}</div><footer>${esc(storeName)} — By ${DEVELOPER} · Payments via Easypaisa (TID verification by store admin)</footer></body></html>`;
+}
+
+app.get("/", async (req, res) => {
+  const db = await loadDb();
+  const cats = [...new Set(db.products.map((p) => p.category))];
+  const cards = db.products.map((p) => {
+    const left = p.type === "auto" ? stockLeft(db, p.id) : null;
+    const out = p.type === "auto" && left <= 0;
+    return `<div class="card" data-cat="${esc(p.category)}">
+      <div class="cat">${esc(p.category)} · ${p.type === "auto" ? "Auto Delivery" : "Manual Service"}</div>
+      <h3>${esc(p.name)}</h3>
+      <div class="desc">${esc(p.description || "")}</div>
+      <div class="price">Rs. ${esc(p.price)}</div>
+      ${p.type === "auto" ? `<div class="stock ${out ? "out" : ""}">${out ? "Out of stock" : left + " available"}</div>` : `<div class="stock">Service — delivered by admin</div>`}
+      <button class="btn" ${out ? "disabled" : ""} onclick="openBuy('${p.id}','${esc(p.name).replace(/'/g, "\\'")}',${Number(p.price)})">${out ? "Out of Stock" : "Buy Now"}</button>
+    </div>`;
+  }).join("");
+  const body = `
+    <h2 style="margin:6px 0">Digital products, delivered automatically after payment confirmation.</h2>
+    <p style="color:#8fa1c7">Pay with Easypaisa, submit your TID, and track your order here — auto products are delivered on-screen as soon as the admin confirms your payment.</p>
+    <div class="cats"><button class="chip on" onclick="filterCat(this,'')">All</button>${cats.map((c) => `<button class="chip" onclick="filterCat(this,'${esc(c).replace(/'/g, "\\'")}')">${esc(c)}</button>`).join("")}</div>
+    <div class="grid" id="grid">${cards || "<p>No products yet.</p>"}</div>
+    <div class="modal" id="buyModal"><div class="box">
+      <h3 id="buyTitle" style="margin-top:0"></h3>
+      <div class="paybox">Easypaisa par payment bhejein:<br>Number: <b>${esc(db.settings.easypaisaNumber)}</b><br>Account Title: <b>${esc(db.settings.easypaisaTitle)}</b><br>Amount: <b id="buyAmount"></b><br><small>Payment ke baad mili hui <b>TID</b> neeche lazmi likhein. Admin TID verify karke order approve karega — koi auto-detection nahi hota, is liye TID sahi likhein.</small></div>
+      <div id="buyMsg"></div>
+      <label>Your name</label><input id="bName" autocomplete="name">
+      <label>Your phone / WhatsApp</label><input id="bPhone" autocomplete="tel">
+      <label>Easypaisa TID</label><input id="bTid" placeholder="e.g. 12345678901">
+      <button class="btn" id="buySubmit">Submit Order</button>
+      <button class="btn ghost" onclick="closeBuy()">Cancel</button>
+    </div></div>
+    <script>
+      let buyId=null;
+      function filterCat(el,cat){document.querySelectorAll('.chip').forEach(c=>c.classList.remove('on'));el.classList.add('on');document.querySelectorAll('#grid .card').forEach(card=>{card.style.display=(!cat||card.dataset.cat===cat)?'':'none';});}
+      function openBuy(id,name,price){buyId=id;document.getElementById('buyTitle').textContent=name;document.getElementById('buyAmount').textContent='Rs. '+price;document.getElementById('buyMsg').innerHTML='';document.getElementById('buyModal').classList.add('open');}
+      function closeBuy(){document.getElementById('buyModal').classList.remove('open');}
+      document.getElementById('buySubmit').onclick=async()=>{
+        const body={productId:buyId,buyerName:document.getElementById('bName').value,buyerPhone:document.getElementById('bPhone').value,tid:document.getElementById('bTid').value};
+        const r=await fetch('/api/order',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+        const j=await r.json();
+        const msg=document.getElementById('buyMsg');
+        if(!r.ok){msg.innerHTML='<div class="msg err">'+j.error+'</div>';return;}
+        msg.innerHTML='<div class="msg ok">Order lag gaya! Aap ka Order ID: <b>'+j.orderId+'</b><br>Ye ID sambhal lein — <a href="/track">Track Order</a> page par ID aur apne phone number se delivery check karein. Admin ke approve karte hi auto product yahin nazar aayega.</div>';
+        document.getElementById('buySubmit').disabled=true;
+      };
+    </script>`;
+  res.send(pageShell(db.settings.storeName + " — Digital Store", db.settings.storeName, body));
+});
+
+app.get("/track", async (req, res) => {
+  const db = await loadDb();
+  const wa = db.settings.supportWhatsApp;
+  const body = `
+    <div class="panel"><h3 style="margin-top:0">Track Your Order</h3>
+    <label>Order ID</label><input id="tId" placeholder="MS-XXXXXXXX">
+    <label>Phone number (jo order karte waqt diya tha)</label><input id="tPhone">
+    <button class="btn" onclick="track()">Check Status</button>
+    <div id="tOut"></div></div>
+    <script>
+      async function track(){
+        const r=await fetch('/api/track',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({orderId:document.getElementById('tId').value,phone:document.getElementById('tPhone').value})});
+        const j=await r.json();const out=document.getElementById('tOut');
+        if(!r.ok){out.innerHTML='<div class="msg err">'+j.error+'</div>';return;}
+        let h='<p><b>'+j.productName+'</b> — Rs. '+j.price+'<br>Status: <span class="status st-'+j.status+'">'+j.status.toUpperCase()+'</span></p>';
+        if(j.status==='pending')h+='<p style="color:#8fa1c7">Aap ki TID verify ho rahi hai. Admin ke approve karte hi delivery yahin nazar aayegi.</p>';
+        if(j.status==='approved'&&j.type==='auto')h+='<p>Your delivery:</p><div class="delivered">'+(j.deliveredItem||'')+'</div>';
+        if(j.status==='approved'&&j.type==='manual')h+='<div class="msg ok">Order confirmed! Admin jald aap se rabta karke service deliver karega.${wa ? " Support WhatsApp: " + esc(wa) : ""}</div>';
+        if(j.note)h+='<p>Note: '+j.note+'</p>';
+        if(j.status==='rejected'||j.status==='cancelled')h+='<p style="color:#ff9a9a">Ye order '+j.status+' ho gaya hai. Masla ho to support se rabta karein.</p>';
+        out.innerHTML=h;
+      }
+      function esc(s){const d=document.createElement('div');d.textContent=s==null?'':s;return d.innerHTML;}
+    </script>`;
+  res.send(pageShell("Track Order — " + db.settings.storeName, db.settings.storeName, body));
+});
+
+app.get("/admin", async (req, res) => {
+  const db = await loadDb();
+  const body = `
+  <div id="authBox" class="panel hidden">
+    <h3 id="authTitle" style="margin-top:0">Admin</h3>
+    <div id="authMsg"></div>
+    <label>Admin password</label><input type="password" id="aPass" autocomplete="current-password">
+    <button class="btn" id="authBtn">Login</button>
+  </div>
+  <div id="panelBox" class="hidden">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+      <h2 style="margin:6px 0">Admin Panel</h2><button class="btn ghost small" onclick="logout()">Logout</button>
+    </div>
+    <div id="pMsg"></div>
+    <div class="panel"><h3 style="margin-top:0">📦 Products</h3><div id="prodList"></div>
+      <h4>Add / Edit Product</h4>
+      <input type="hidden" id="pId">
+      <label>Name</label><input id="pName">
+      <label>Category</label><input id="pCat" placeholder="e.g. AI Tools">
+      <label>Price (PKR)</label><input id="pPrice" type="number" min="0">
+      <label>Type</label><select id="pType"><option value="auto">AUTO — stock se auto delivery</option><option value="manual">MANUAL — service, khud deliver karni hai</option></select>
+      <label>Description</label><textarea id="pDesc" rows="3"></textarea>
+      <button class="btn" onclick="saveProduct()">Save Product</button>
+      <button class="btn ghost" onclick="clearForm()">Clear</button>
+    </div>
+    <div class="panel"><h3 style="margin-top:0">🗄️ Stock (sirf AUTO products ke liye)</h3>
+      <label>Product</label><select id="sProduct"></select>
+      <label>Stock lines — har line = ek buyer ki delivery. Ek sath bohat si lines paste kar dein:</label>
+      <textarea id="sLines" rows="6" placeholder="CODE-001&#10;CODE-002&#10;CODE-003"></textarea>
+      <button class="btn" onclick="addStock()">Add Stock</button>
+      <button class="btn ghost" onclick="viewStock()">View Stock</button>
+      <div id="stockOut" style="margin-top:10px"></div>
+    </div>
+    <div class="panel"><h3 style="margin-top:0">🧾 Orders</h3><div id="orderList"></div></div>
+    <div class="panel"><h3 style="margin-top:0">⚙️ Store Settings</h3>
+      <label>Store name</label><input id="setName">
+      <label>Easypaisa number</label><input id="setNum">
+      <label>Easypaisa account title</label><input id="setTitle">
+      <label>Support WhatsApp (optional)</label><input id="setWa">
+      <button class="btn" onclick="saveSettings()">Save Settings</button>
+    </div>
+    <div class="panel"><h3 style="margin-top:0">🔐 Security</h3>
+      <h4>Password Change Karein</h4>
+      <label>Mojooda password</label><input type="password" id="cpCur" autocomplete="current-password">
+      <label>Naya password (kam az kam 6 characters — lamba aur mushkil rakhein)</label><input type="password" id="cpNew" autocomplete="new-password">
+      <button class="btn" onclick="changePassword()">Change Password</button>
+      <h4 style="margin-top:18px">Tamam Sessions Khatam Karein</h4>
+      <p style="color:#8fa1c7;font-size:14px">Agar shak ho ke koi aur aap ka panel chala raha hai, to ye button dabayein — baqi tamam devices/browsers se admin logout ho jayega, sirf ye wala chalta rahega.</p>
+      <button class="btn danger" onclick="logoutAll()">Log Out All Sessions</button>
+    </div>
+    <div class="panel"><h3 style="margin-top:0">🕵️ Activity Log</h3>
+      <p style="color:#8fa1c7;font-size:14px">Panel ki har harkat yahan record hoti hai — login, product, stock, order ke faislay, settings. Koi ajnabi harkat nazar aye to foran password change karke "Log Out All Sessions" dabayein.</p>
+      <div id="activityList"></div>
+    </div>
+    <div class="panel guide"><h3 style="margin-top:0">📖 Guide — Service / Product kaisy add karein</h3>
+      <p><b>Step 1 — Product banayein:</b> Upar Products wale hisse mein naam, category, price aur description likhein.</p>
+      <p><b>Step 2 — Type chunein:</b> <b>AUTO</b> ka matlab hai ke buyer ko cheez foran screen par mil jayegi — is ke liye Step 3 mein stock lazmi add karna hai. <b>MANUAL</b> ka matlab hai service hai jo aap khud deliver karenge (buyer ko sirf "order confirmed" nazar aayega).</p>
+      <p><b>Step 3 — Stock add karein (sirf AUTO):</b> Stock wale hisse mein product chunein, aur har line mein ek deliverable likh kar paste kar dein (code, key, ya detail). Ek line sirf ek buyer ko jati hai.</p>
+      <p><b>Step 4 — Order approve karein:</b> Buyer Easypaisa par payment karke TID deta hai. Orders wale hisse mein us ki TID apni Easypaisa app mein check karein — payment mil jaye to <b>Approve</b> dabayein: AUTO product ki stock line usi waqt buyer ko us ke Track Order page par nazar aa jayegi. Payment na mili ho to <b>Reject</b> kar dein.</p>
+      <p><b>Note:</b> Easypaisa personal account par payment ka koi auto-pata nahi chalta — TID verify karna admin ka kaam hai. Yahi is system ka imandari wala tareeqa hai.</p>
+      <p><b>🔐 Security note:</b> Admin password lamba aur mushkil rakhein aur <b>kisi ko na dein</b> — na dost ko, na customer ko. Waqt par <b>Activity Log</b> dekhte rahein: wahan har login aur har action record hota hai, koi aur panel chalaye to foran nazar aa jayega. Zara sa bhi shak ho to pehle <b>Log Out All Sessions</b> dabayein, phir <b>password change</b> kar dein.</p>
+    </div>
+  </div>
+  <script>
+    const $=id=>document.getElementById(id);
+    function esc(s){const d=document.createElement('div');d.textContent=s==null?'':s;return d.innerHTML;}
+    async function api(url,body){const r=await fetch(url,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||'Error');return j;}
+    let products=[];
+    async function init(){
+      const st=await api('/api/admin/status');
+      if(st.loggedIn){showPanel();return;}
+      $('authBox').classList.remove('hidden');
+      if(st.setupNeeded){$('authTitle').textContent='Admin Password Set Karein (pehli dafa)';$('authBtn').textContent='Set Password & Login';}
+      $('authBtn').onclick=async()=>{
+        try{
+          if(st.setupNeeded){await api('/api/admin/setup',{password:$('aPass').value});}
+          await api('/api/admin/login',{password:$('aPass').value});
+          showPanel();
+        }catch(e){$('authMsg').innerHTML='<div class="msg err">'+esc(e.message)+'</div>';}
+      };
+    }
+    async function showPanel(){$('authBox').classList.add('hidden');$('panelBox').classList.remove('hidden');await refresh();}
+    async function logout(){await api('/api/admin/logout',{});location.reload();}
+    async function refresh(){
+      const o=await api('/api/admin/overview');products=o.products;
+      $('setName').value=o.settings.storeName;$('setNum').value=o.settings.easypaisaNumber;$('setTitle').value=o.settings.easypaisaTitle;$('setWa').value=o.settings.supportWhatsApp||'';
+      $('prodList').innerHTML=products.length?'<table><tr><th>Name</th><th>Cat</th><th>Price</th><th>Type</th><th>Stock</th><th></th></tr>'+products.map(p=>'<tr><td>'+esc(p.name)+'</td><td>'+esc(p.category)+'</td><td>Rs. '+p.price+'</td><td>'+p.type+'</td><td>'+(p.type==='auto'?p.stockLeft+' / '+p.stockTotal:'—')+'</td><td><button class="btn ghost small" onclick="editP(\\''+p.id+'\\')">Edit</button> <button class="btn danger small" onclick="delP(\\''+p.id+'\\')">Delete</button></td></tr>').join('')+'</table>':'<p>No products yet.</p>';
+      $('sProduct').innerHTML=products.filter(p=>p.type==='auto').map(p=>'<option value="'+p.id+'">'+esc(p.name)+' (stock: '+p.stockLeft+')</option>').join('')||'<option value="">No AUTO products</option>';
+      $('orderList').innerHTML=o.orders.length?'<table><tr><th>Order</th><th>Product</th><th>Buyer</th><th>TID</th><th>Status</th><th>Action</th></tr>'+o.orders.map(od=>'<tr><td>'+od.id+'<br><small>'+new Date(od.createdAt).toLocaleString()+'</small></td><td>'+esc(od.productName)+'<br>Rs. '+od.price+'</td><td>'+esc(od.buyerName)+'<br>'+esc(od.buyerPhone)+'</td><td>'+esc(od.tid)+'</td><td><span class="status st-'+od.status+'">'+od.status.toUpperCase()+'</span>'+(od.deliveredItem?'<br><small>Delivered: '+esc(od.deliveredItem)+'</small>':'')+'</td><td>'+(od.status==='pending'?'<button class="btn small" onclick="decide(\\''+od.id+'\\',\\'approve\\')">Approve</button> <button class="btn danger small" onclick="decide(\\''+od.id+'\\',\\'reject\\')">Reject</button> <button class="btn ghost small" onclick="decide(\\''+od.id+'\\',\\'cancel\\')">Cancel</button>':'')+'</td></tr>').join('')+'</table>':'<p>No orders yet.</p>';
+      $('activityList').innerHTML=o.activity&&o.activity.length?'<table><tr><th>Time</th><th>Action</th><th>Detail</th><th>IP</th></tr>'+o.activity.map(a=>'<tr><td><small>'+new Date(a.ts).toLocaleString()+'</small></td><td>'+esc(a.action)+'</td><td>'+esc(a.detail)+'</td><td><small>'+esc(a.ip)+'</small></td></tr>').join('')+'</table>':'<p>Abhi koi activity nahi.</p>';
+    }
+    function editP(id){const p=products.find(x=>x.id===id);if(!p)return;$('pId').value=p.id;$('pName').value=p.name;$('pCat').value=p.category;$('pPrice').value=p.price;$('pType').value=p.type;$('pDesc').value=p.description||'';window.scrollTo({top:0,behavior:'smooth'});}
+    function clearForm(){['pId','pName','pCat','pPrice','pDesc'].forEach(i=>$(i).value='');}
+    async function delP(id){if(!confirm('Product delete kar dein? Is ka stock bhi delete ho jayega.'))return;await api('/api/admin/product/delete',{id});await refresh();}
+    async function saveProduct(){try{await api('/api/admin/product',{id:$('pId').value||undefined,name:$('pName').value,category:$('pCat').value,price:$('pPrice').value,type:$('pType').value,description:$('pDesc').value});$('pMsg').innerHTML='<div class="msg ok">Product save ho gaya.</div>';clearForm();await refresh();}catch(e){$('pMsg').innerHTML='<div class="msg err">'+esc(e.message)+'</div>';}}
+    async function addStock(){try{const j=await api('/api/admin/stock',{productId:$('sProduct').value,lines:$('sLines').value});$('stockOut').innerHTML='<div class="msg ok">'+j.added+' lines add ho gayi. Ab stock bacha: '+j.stockLeft+'</div>';$('sLines').value='';await refresh();}catch(e){$('stockOut').innerHTML='<div class="msg err">'+esc(e.message)+'</div>';}}
+    async function viewStock(){try{const j=await api('/api/admin/stock/'+$('sProduct').value);$('stockOut').innerHTML='<p>Total: '+j.total+' · Bacha: '+j.left+'</p>'+j.items.map(s=>'<div>'+(s.used?'✅':'🟢')+' '+esc(s.line)+(s.used?' → '+s.orderId:'')+'</div>').join('');}catch(e){$('stockOut').innerHTML='<div class="msg err">'+esc(e.message)+'</div>';}}
+    async function decide(id,action){try{await api('/api/admin/order/decide',{orderId:id,action});await refresh();}catch(e){$('pMsg').innerHTML='<div class="msg err">'+esc(e.message)+'</div>';}}
+    async function saveSettings(){try{await api('/api/admin/settings',{storeName:$('setName').value,easypaisaNumber:$('setNum').value,easypaisaTitle:$('setTitle').value,supportWhatsApp:$('setWa').value});$('pMsg').innerHTML='<div class="msg ok">Settings save ho gayi.</div>';}catch(e){$('pMsg').innerHTML='<div class="msg err">'+esc(e.message)+'</div>';}}
+    async function changePassword(){try{await api('/api/admin/change-password',{currentPassword:$('cpCur').value,newPassword:$('cpNew').value});$('pMsg').innerHTML='<div class="msg ok">Password change ho gaya.</div>';$('cpCur').value='';$('cpNew').value='';await refresh();}catch(e){$('pMsg').innerHTML='<div class="msg err">'+esc(e.message)+'</div>';}}
+    async function logoutAll(){if(!confirm('Baqi tamam sessions khatam kar dein? Sirf ye wala browser login rahega.'))return;try{const j=await api('/api/admin/logout-all',{});$('pMsg').innerHTML='<div class="msg ok">'+j.revoked+' session(s) khatam ho gaye.</div>';await refresh();}catch(e){$('pMsg').innerHTML='<div class="msg err">'+esc(e.message)+'</div>';}}
+    init();
+  </script>`;
+  res.send(pageShell("Admin — " + db.settings.storeName, db.settings.storeName, body));
+});
+
+if (require.main === module) {
+  app.listen(PORT, () => console.log(`${SERVICE} listening on ${PORT} (blob: ${USE_BLOB})`));
+}
+module.exports = app;
