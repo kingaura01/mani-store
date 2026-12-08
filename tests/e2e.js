@@ -203,6 +203,71 @@ async function rawCall(method, url, body, cookieVal) {
   r = await call("POST", "/api/support", { name: "RL Tester", phone: "03009998887", orderId: "", message: "one too many" }, false);
   check("6th ticket within the hour rejected (429)", r.status === 429);
 
+  // 16h. HISTORY — buyer apne phone se purane orders dekhta hai aur approved
+  // order ka item Order ID dobara likh kar wapas copy karta hai (claim).
+  const PHONE_A = "03001112223", PHONE_B = "03004445556";
+
+  // empty phone rejected (validation happens before the rate-limit bucket)
+  r = await call("POST", "/api/history", { phone: "  " }, false);
+  check("history without phone rejected (400)", r.status === 400);
+
+  // buyer A history lists order1 — and the list payload carries NO delivered content
+  r = await call("POST", "/api/history", { phone: PHONE_A }, false);
+  const histA = (r.j && r.j.orders) || [];
+  const hEntry1 = histA.find((o) => o.id === order1);
+  check("history lists buyer A's approved order with full ID + fields", !!hEntry1 && hEntry1.status === "approved" && hEntry1.productName === "Test Auto Item" && hEntry1.price === 250);
+  check("history list payload has NO delivered item", !JSON.stringify(r.j).includes("LINE-A") && !(hEntry1 && "deliveredItem" in hEntry1));
+
+  // reveal with the correct order ID returns the item
+  r = await call("POST", "/api/history/reveal", { phone: PHONE_A, orderId: order1 }, false);
+  check("reveal with correct order ID returns the delivered item", r.status === 200 && r.j.deliveredItem === "LINE-A", r.j && r.j.deliveredItem);
+
+  // reveal with a wrong order ID fails
+  r = await call("POST", "/api/history/reveal", { phone: PHONE_A, orderId: "MS-00000000" }, false);
+  check("reveal with wrong order ID rejected (404)", r.status === 404 && !(r.j && r.j.deliveredItem));
+
+  // reveal with someone else's phone fails even with the right order ID
+  r = await call("POST", "/api/history/reveal", { phone: PHONE_B, orderId: order1 }, false);
+  check("reveal with wrong phone rejected (404)", r.status === 404 && !(r.j && r.j.deliveredItem));
+
+  // buyer B history lists B's order only — never A's
+  r = await call("POST", "/api/history", { phone: PHONE_B }, false);
+  const histB = (r.j && r.j.orders) || [];
+  check("buyer B history has own order, NOT buyer A's", histB.some((o) => o.id === order2) && !histB.some((o) => o.id === order1));
+
+  // unknown phone -> empty history, no error
+  r = await call("POST", "/api/history", { phone: "03001234567" }, false);
+  check("history for unknown phone is an empty list", r.status === 200 && Array.isArray(r.j.orders) && r.j.orders.length === 0);
+
+  // pending order cannot be revealed
+  r = await call("POST", "/api/order", { productId: demoAuto.id, buyerName: "Buyer One", buyerPhone: PHONE_A, tid: "TID-555" }, false);
+  const order5 = r.j.orderId;
+  check("pending order #5 created for reveal test", !!order5);
+  r = await call("POST", "/api/history/reveal", { phone: PHONE_A, orderId: order5 }, false);
+  check("reveal of a PENDING order refused, no item leaked", r.status === 400 && !(r.j && r.j.deliveredItem));
+
+  // history page + links + copy-button markup
+  const histResp = await fetch(BASE + "/history");
+  const histHtml = await histResp.text();
+  check("history page loads with lookup form", histResp.status === 200 && histHtml.includes("Meri History Dekhein"));
+  check("history page has reveal + copy code", histHtml.includes("/api/history/reveal") && histHtml.includes("copyEl"));
+  const homeHist = await (await fetch(BASE + "/")).text();
+  check("storefront links to /history", homeHist.includes('href="/history"'));
+  check("checkout paybox has Easypaisa copy button", homeHist.includes('id="payNum"') && homeHist.includes("copyEl('payNum'"));
+  const trackHtml = await (await fetch(BASE + "/track")).text();
+  check("track page links to /history and has delivery copy button", trackHtml.includes('href="/history"') && trackHtml.includes("copyEl('trackItem'"));
+
+  // rate limit: 20 history-bucket hits per hour per IP. This section already
+  // used 7 (history A, reveal ok, reveal wrong-ID, reveal wrong-phone,
+  // history B, history unknown, reveal pending) — so exactly 13 more succeed.
+  let loopOk = 0, got429 = false;
+  for (let i = 0; i < 30; i++) {
+    const rr = await call("POST", "/api/history", { phone: "03005550001" }, false);
+    if (rr.status === 429) { got429 = true; break; }
+    if (rr.status === 200) loopOk++;
+  }
+  check("history lookups capped at 20/hour per IP (429 after limit)", got429 && loopOk === 13, "loopOk=" + loopOk);
+
   // 16b. every admin endpoint rejects unauthenticated callers
   const adminEndpoints = [
     ["GET", "/api/admin/overview", null],
