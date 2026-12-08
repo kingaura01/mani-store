@@ -1,0 +1,216 @@
+// End-to-end test for MANI STORE (local storage backend).
+const fs = require("fs");
+const path = require("path");
+
+const BASE = "http://127.0.0.1:3210";
+let cookie = "";
+let failures = 0;
+function check(name, cond, extra) {
+  console.log((cond ? "PASS" : "FAIL") + " | " + name + (extra ? " | " + extra : ""));
+  if (!cond) failures++;
+}
+async function call(method, url, body, useCookie) {
+  const headers = { "Content-Type": "application/json" };
+  if (useCookie !== false && cookie) headers.Cookie = cookie;
+  const r = await fetch(BASE + url, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  const setCookie = r.headers.get("set-cookie");
+  if (setCookie && useCookie !== false) cookie = setCookie.split(";")[0];
+  let j = null;
+  try { j = await r.json(); } catch (e) {}
+  return { status: r.status, j };
+}
+// Raw call with an explicit cookie (for multi-session tests); returns {status, j, setCookie}
+async function rawCall(method, url, body, cookieVal) {
+  const headers = { "Content-Type": "application/json" };
+  if (cookieVal) headers.Cookie = cookieVal;
+  const r = await fetch(BASE + url, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  let j = null;
+  try { j = await r.json(); } catch (e) {}
+  const sc = r.headers.get("set-cookie");
+  return { status: r.status, j, setCookie: sc ? sc.split(";")[0] : null };
+}
+
+(async () => {
+  // clean db
+  const dbFile = path.join(__dirname, "..", "data", "db.json");
+  if (fs.existsSync(dbFile)) fs.unlinkSync(dbFile);
+
+  // 1. admin status -> setup needed
+  let r = await call("GET", "/api/admin/status");
+  check("admin setup needed on first run", r.j.setupNeeded === true);
+
+  // 2. buyer cannot reach admin APIs before login
+  r = await call("GET", "/api/admin/overview", null, false);
+  check("admin overview blocked without login (401)", r.status === 401);
+
+  // 3. setup admin password
+  r = await call("POST", "/api/admin/setup", { password: "testpass123" });
+  check("admin password setup", r.j.ok === true);
+
+  // 4. wrong password rejected
+  cookie = "";
+  r = await call("POST", "/api/admin/login", { password: "wrongpass" });
+  check("wrong admin password rejected (401)", r.status === 401);
+
+  // 5. correct login
+  r = await call("POST", "/api/admin/login", { password: "testpass123" });
+  check("admin login works", r.j.ok === true && cookie.includes("ms_admin"));
+
+  // 6. seeded demo products visible publicly
+  r = await call("GET", "/api/products", null, false);
+  const demoAuto = r.j.products.find((p) => p.type === "auto");
+  const demoManual = r.j.products.find((p) => p.type === "manual");
+  check("seeded AUTO demo product with 3 stock", !!demoAuto && demoAuto.stock === 3, demoAuto && demoAuto.name);
+  check("seeded MANUAL demo product", !!demoManual);
+
+  // 7. create a fresh AUTO product via admin
+  r = await call("POST", "/api/admin/product", { name: "Test Auto Item", category: "Testing", price: 250, type: "auto", description: "e2e" });
+  check("admin creates AUTO product", r.j.ok === true);
+  r = await call("GET", "/api/admin/overview");
+  const prod = r.j.products.find((p) => p.name === "Test Auto Item");
+  check("product listed in admin overview", !!prod);
+
+  // 8. bulk add 3 stock lines
+  r = await call("POST", "/api/admin/stock", { productId: prod.id, lines: "LINE-A\nLINE-B\nLINE-C" });
+  check("bulk stock add = 3, left = 3", r.j.added === 3 && r.j.stockLeft === 3);
+
+  // 9. TID-less order rejected
+  r = await call("POST", "/api/order", { productId: prod.id, buyerName: "Buyer One", buyerPhone: "03001112223", tid: "" }, false);
+  check("order without TID rejected (400)", r.status === 400);
+
+  // 10. buyer order #1
+  r = await call("POST", "/api/order", { productId: prod.id, buyerName: "Buyer One", buyerPhone: "03001112223", tid: "TID-111" }, false);
+  const order1 = r.j.orderId;
+  check("buyer order #1 created pending", !!order1);
+
+  // 11. buyer cannot see delivery before approval; wrong phone cannot track
+  r = await call("POST", "/api/track", { orderId: order1, phone: "03001112223" }, false);
+  check("order #1 pending, no delivery yet", r.j.status === "pending" && !r.j.deliveredItem);
+  r = await call("POST", "/api/track", { orderId: order1, phone: "03999999999" }, false);
+  check("track with wrong phone rejected (404)", r.status === 404);
+
+  // 12. buyer cannot see stock list (admin-only)
+  r = await call("GET", "/api/admin/stock/" + prod.id, null, false);
+  check("stock list blocked for buyer (401)", r.status === 401);
+
+  // 13. approve order #1 -> exactly one line delivered, stock 3 -> 2
+  r = await call("POST", "/api/admin/order/decide", { orderId: order1, action: "approve" });
+  check("approve order #1 delivers exactly one line", r.j.status === "approved" && r.j.deliveredItem === "LINE-A", r.j.deliveredItem);
+  r = await call("POST", "/api/track", { orderId: order1, phone: "03001112223" }, false);
+  check("buyer sees delivered line on track page", r.j.deliveredItem === "LINE-A");
+  r = await call("GET", "/api/products", null, false);
+  const afterFirst = r.j.products.find((p) => p.id === prod.id);
+  check("public stock dropped 3 -> 2", afterFirst.stock === 2);
+
+  // 14. second order cycle works, delivers next line
+  r = await call("POST", "/api/order", { productId: prod.id, buyerName: "Buyer Two", buyerPhone: "03004445556", tid: "TID-222" }, false);
+  const order2 = r.j.orderId;
+  r = await call("POST", "/api/admin/order/decide", { orderId: order2, action: "approve" });
+  check("order #2 delivers next line (LINE-B)", r.j.deliveredItem === "LINE-B");
+  r = await call("GET", "/api/admin/stock/" + prod.id);
+  check("stock view: total 3, left 1", r.j.total === 3 && r.j.left === 1);
+
+  // 15. MANUAL product order -> approve -> confirmed, no delivered item
+  r = await call("POST", "/api/order", { productId: demoManual.id, buyerName: "Buyer Three", buyerPhone: "03007778889", tid: "TID-333" }, false);
+  const order3 = r.j.orderId;
+  r = await call("POST", "/api/admin/order/decide", { orderId: order3, action: "approve" });
+  check("manual order approved", r.j.status === "approved");
+  r = await call("POST", "/api/track", { orderId: order3, phone: "03007778889" }, false);
+  check("manual order shows confirmed, no stock line", r.j.status === "approved" && r.j.deliveredItem === null && r.j.type === "manual");
+
+  // 16. reject flow
+  r = await call("POST", "/api/order", { productId: prod.id, buyerName: "Buyer Four", buyerPhone: "03000000000", tid: "TID-FAKE" }, false);
+  const order4 = r.j.orderId;
+  r = await call("POST", "/api/admin/order/decide", { orderId: order4, action: "reject", note: "Payment nahi mili" });
+  check("reject works with note", r.j.status === "rejected");
+  r = await call("POST", "/api/track", { orderId: order4, phone: "03000000000" }, false);
+  check("rejected order tracked with note", r.j.status === "rejected" && r.j.note === "Payment nahi mili");
+
+  // 16b. every admin endpoint rejects unauthenticated callers
+  const adminEndpoints = [
+    ["GET", "/api/admin/overview", null],
+    ["POST", "/api/admin/product", { name: "x", price: 1 }],
+    ["POST", "/api/admin/product/delete", { id: "x" }],
+    ["POST", "/api/admin/stock", { productId: "x", lines: "y" }],
+    ["GET", "/api/admin/stock/" + prod.id, null],
+    ["POST", "/api/admin/order/decide", { orderId: "x", action: "approve" }],
+    ["POST", "/api/admin/settings", { storeName: "Hacked Store" }],
+    ["POST", "/api/admin/change-password", { currentPassword: "a", newPassword: "bbbbbb" }],
+    ["POST", "/api/admin/logout-all", {}],
+    ["POST", "/api/admin/logout", {}],
+  ];
+  let allBlocked = true;
+  for (const [m, u, b] of adminEndpoints) {
+    const rr = await rawCall(m, u, b, null);
+    if (rr.status !== 401) { allBlocked = false; console.log("   not blocked:", m, u, rr.status); }
+  }
+  check("ALL admin endpoints return 401 without login", allBlocked);
+  // (store name integrity is verified via the authenticated overview in 16c below)
+
+  // 16c. activity log recorded the key events (login, product, stock, approval)
+  r = await call("GET", "/api/admin/overview");
+  const acts = (r.j.activity || []).map((a) => a.action);
+  check("activity log has login.success", acts.includes("login.success"));
+  check("activity log has login.failed (the wrong-password try)", acts.includes("login.failed"));
+  check("activity log has product.create", acts.includes("product.create"));
+  check("activity log has stock.add", acts.includes("stock.add"));
+  check("activity log has order.approved", acts.includes("order.approved"));
+  check("settings unchanged by unauthenticated attempt", r.j.settings.storeName === "MANI STORE");
+
+  // 16d. password stored hashed only — plaintext never touches disk
+  const dbRaw = fs.readFileSync(dbFile, "utf8");
+  check("db file contains NO plaintext admin password", !dbRaw.includes("testpass123"));
+  check("db file contains a scrypt hash + salt", dbRaw.includes("adminHash") && dbRaw.includes("adminSalt"));
+
+  // 16e. change password: wrong current rejected, correct works, old password dies
+  r = await call("POST", "/api/admin/change-password", { currentPassword: "not-the-password", newPassword: "newpass456" });
+  check("change password with wrong current rejected (401)", r.status === 401);
+  r = await call("POST", "/api/admin/change-password", { currentPassword: "testpass123", newPassword: "newpass456" });
+  check("change password works", r.j.ok === true);
+  r = await call("POST", "/api/admin/logout", {});
+  check("logout works", r.j.ok === true);
+  cookie = "";
+  r = await call("POST", "/api/admin/login", { password: "testpass123" });
+  check("old password no longer works (401)", r.status === 401);
+  r = await call("POST", "/api/admin/login", { password: "newpass456" });
+  check("new password works", r.j.ok === true);
+
+  // 16f. logout-all revokes other sessions but keeps the current one alive
+  const second = await rawCall("POST", "/api/admin/login", { password: "newpass456" }, null);
+  const secondCookie = second.setCookie;
+  check("second session login works", second.status === 200 && !!secondCookie);
+  let probe = await rawCall("GET", "/api/admin/overview", null, secondCookie);
+  check("second session can access panel before revoke", probe.status === 200);
+  r = await call("POST", "/api/admin/logout-all", {});
+  check("logout-all works", r.j.ok === true && r.j.revoked >= 2, "revoked=" + (r.j && r.j.revoked));
+  probe = await rawCall("GET", "/api/admin/overview", null, secondCookie);
+  check("other session revoked after logout-all (401)", probe.status === 401);
+  r = await call("GET", "/api/admin/overview");
+  check("current session survives logout-all (fresh login)", r.status === 200);
+  r = await call("POST", "/api/admin/logout", {});
+  cookie = "";
+
+  // 16g. login lockout: 5 failed attempts -> even the CORRECT password is refused, same generic message
+  let wrongMsg = null;
+  for (let i = 0; i < 5; i++) {
+    const rr = await rawCall("POST", "/api/admin/login", { password: "bad-" + i }, null);
+    if (i === 0) wrongMsg = rr.j && rr.j.error;
+    if (rr.status !== 401) check("failed attempt " + (i + 1) + " returns 401", false);
+  }
+  check("5 failed login attempts all 401 with generic message", typeof wrongMsg === "string" && wrongMsg.length > 0, wrongMsg);
+  const locked = await rawCall("POST", "/api/admin/login", { password: "newpass456" }, null);
+  check("correct password refused during lockout (401)", locked.status === 401);
+  check("lockout error identical to wrong-password error (no hint)", locked.j && locked.j.error === wrongMsg);
+
+  // 17. storefront + track + admin pages load
+  for (const p of ["/", "/track", "/admin", "/health"]) {
+    const resp = await fetch(BASE + p);
+    check("page loads: " + p, resp.status === 200);
+  }
+  const home = await (await fetch(BASE + "/")).text();
+  check("storefront shows MANI STORE + Easypaisa number", home.includes("MANI STORE") && home.includes("03440217404"));
+  check("storefront does NOT claim auto payment detection", !/auto.?detect|automatic verification/i.test(home.replace("koi auto-detection nahi hota", "")));
+
+  console.log(failures === 0 ? "\nALL TESTS PASSED" : "\n" + failures + " TEST(S) FAILED");
+  process.exit(failures ? 1 : 0);
+})().catch((e) => { console.error("TEST ERROR", e); process.exit(1); });
