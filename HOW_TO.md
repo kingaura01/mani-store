@@ -1,9 +1,10 @@
 # MANI STORE — Mani ke liye Guide (Roman Urdu)
 
 ## Admin Panel kaisy kholein
-1. Store ki website par jayein aur upar **Admin** par click karein (ya address ke akhir mein `/admin` likhein).
-2. **Pehli dafa:** aap se admin password banane ko kaha jayega — lamba aur mushkil password rakhein aur yaad rakhein. Ye password sirf ek dafa banta hai.
-3. **Agli dafa:** wahi password likh kar Login karein.
+1. **Admin ka link site par kahin nahi hai** — na upar menu mein, na neeche. Ye jaan boojh kar hai, taake aam visitor ko pata hi na chale ke panel kahan hai.
+2. Panel kholne ke liye browser ke address bar mein store ke address ke akhir mein khud **`/admin`** likhein — maslan `store.manimode.site/admin` — aur Enter karein.
+3. **Pehli dafa:** aap se admin password banane ko kaha jayega — lamba aur mushkil password rakhein aur yaad rakhein. Ye password sirf ek dafa banta hai.
+4. **Agli dafa:** wahi password likh kar Login karein.
 
 ## Product / Service kaisy add karein
 1. Admin Panel mein **Products** wale hisse mein jayein.
@@ -58,6 +59,47 @@ Aur ye bhi note karein:
 - Checkout par Easypaisa number ke sath bhi **📋 Copy** button hai, taake buyer number ghalat type na kare.
 - Item sirf usi buyer ko milta hai jis ka **phone number aur Order ID dono match** karein — koi doosra banda kisi aur ka item history se nahi le sakta.
 - To customer ko seedha ye ek jumla keh dein: **"Store ke History page par apna wahi number likhein jo order karte waqt diya tha, apna item wahan se dobara copy kar lein."**
+
+## 💰 Wallet system — customer accounts aur fund
+
+Store par ab do tareeqay hain khareedne ke:
+- **Guest tareeqa (purana):** baghair account ke Easypaisa TID de kar order — jaisa pehle tha, bilkul waisa hi.
+- **Wallet tareeqa (naya):** customer **account** bana kar wallet mein paisa jama karta hai, phir balance se foran khareedta hai — har dafa TID likhne ki zaroorat nahi.
+
+### Customer account kaisy banta hai
+1. Customer **Login** page par **Create Account** se apna naam, phone number aur password deta hai. **Phone number hi us ki pehchan hai** — ek number par ek hi account banta hai.
+2. Password ghalat 5 dafa likhne par login 15 minute band ho jata hai (bilkul admin wali hifazat).
+
+### Add Fund — paisa wallet mein kaisy aata hai
+1. Customer apne **My Account** page par **Add Fund** hisse mein jata hai.
+2. Wo pehle aap ke Easypaisa number par payment bhejta hai, phir website par **amount + TID** submit karta hai — ek **request** ban jati hai jo **PENDING** rehti hai. Is waqt us ke wallet mein paisa **nahi** aata.
+3. Aap Admin Panel ke **💰 Wallet Requests** hisse mein wo request dekhte hain.
+4. Pehle apni **Easypaisa app mein wo TID check karein** — payment asal mein ayi hai ya nahi:
+   - Ayi hai → **Approve** dabayein. Paisa **usi waqt** customer ke wallet mein chala jayega aur us ke ledger mein entry ban jayegi.
+   - Nahi ayi → **Reject** kar dein. Wallet mein kuch nahi jayega.
+5. Ek TID sirf **ek dafa** istemal ho sakti hai — system duplicate TID khud rok deta hai.
+
+> Yahan bhi wahi sach hai: personal Easypaisa par payment ka auto-pata nahi chalta. TID verify karna aap ka kaam hai — Approve se pehle hamesha app mein check karein.
+
+### Wallet se khareed
+- Customer kisi bhi product par **Buy Now → Wallet Se Buy Karein** dabata hai (ya apne Account page ki Services list se).
+- Balance price se zyada ya barabar ho to paisa foran kat jata hai: **AUTO** product ki delivery usi waqt screen par mil jati hai, **MANUAL** service ka order confirm ho jata hai aur aap usay apne tareeqay se deliver karte hain.
+- Balance kam ho to saaf error aata hai — "Add Fund karein" — aur paisa nahi katta.
+- Customer apna balance store ke upar menu mein bhi har waqt dekh sakta hai (💰 Rs. X).
+
+### Refund
+- Wallet se bana hua order agar aap **Orders** mein **Cancel** karein (ya pending ho to Reject/Cancel), to **paisa khud-ba-khud customer ke wallet mein wapas** chala jata hai aur ledger mein **"Refund"** ki entry ban jati hai. Aap ko alag se kuch nahi karna.
+- Note: AUTO product deliver ho chuka ho to cancel par paisa wapas ho jata hai, magar **deliver ki gayi stock line wapas stock mein nahi aati** (customer usay dekh chuka hota hai).
+- Guest (TID wale) orders is auto-refund mein shamil nahi — un ka paisa aap khud Easypaisa se wapas bhejte hain.
+
+### Customers ki list aur Block
+- Panel ke **👥 Customers** hisse mein har registered customer ka naam, number, balance, orders ki tadaad aur join date nazar aati hai.
+- Koi customer ghalat harkat kare (maslan jhooti TIDein bhejna) to **Block** kar dein — wo login nahi kar sakega aur us ki mojooda sessions foran band ho jayengi. **Unblock** se wapas khul jata hai.
+- Har top-up approval, refund aur block **Activity Log** mein bhi record hota hai.
+
+### Customer ko kya kehna hai
+- Fund wala customer phas jaye to ye keh dein: **"My Account page par Add Fund mein pehle Easypaisa par payment bhejein, phir amount aur TID likh dein — main verify karke approve kar dunga, paisa aap ke wallet mein aa jayega."**
+- Wallet se khareeda hua item kho jaye to wo **My Account → Mere Orders → View / Copy** se khud wapas copy kar sakta hai — bilkul History wale tareeqay ki tarah.
 
 ## Settings
 - **Store Settings** mein store ka naam, Easypaisa number, account title aur support WhatsApp number kabhi bhi badal sakte hain.
