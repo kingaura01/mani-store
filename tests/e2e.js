@@ -203,70 +203,204 @@ async function rawCall(method, url, body, cookieVal) {
   r = await call("POST", "/api/support", { name: "RL Tester", phone: "03009998887", orderId: "", message: "one too many" }, false);
   check("6th ticket within the hour rejected (429)", r.status === 429);
 
-  // 16h. HISTORY — buyer apne phone se purane orders dekhta hai aur approved
-  // order ka item Order ID dobara likh kar wapas copy karta hai (claim).
-  const PHONE_A = "03001112223", PHONE_B = "03004445556";
-
-  // empty phone rejected (validation happens before the rate-limit bucket)
-  r = await call("POST", "/api/history", { phone: "  " }, false);
-  check("history without phone rejected (400)", r.status === 400);
-
-  // buyer A history lists order1 — and the list payload carries NO delivered content
-  r = await call("POST", "/api/history", { phone: PHONE_A }, false);
-  const histA = (r.j && r.j.orders) || [];
-  const hEntry1 = histA.find((o) => o.id === order1);
-  check("history lists buyer A's approved order with full ID + fields", !!hEntry1 && hEntry1.status === "approved" && hEntry1.productName === "Test Auto Item" && hEntry1.price === 250);
-  check("history list payload has NO delivered item", !JSON.stringify(r.j).includes("LINE-A") && !(hEntry1 && "deliveredItem" in hEntry1));
-
-  // reveal with the correct order ID returns the item
-  r = await call("POST", "/api/history/reveal", { phone: PHONE_A, orderId: order1 }, false);
-  check("reveal with correct order ID returns the delivered item", r.status === 200 && r.j.deliveredItem === "LINE-A", r.j && r.j.deliveredItem);
-
-  // reveal with a wrong order ID fails
-  r = await call("POST", "/api/history/reveal", { phone: PHONE_A, orderId: "MS-00000000" }, false);
-  check("reveal with wrong order ID rejected (404)", r.status === 404 && !(r.j && r.j.deliveredItem));
-
-  // reveal with someone else's phone fails even with the right order ID
-  r = await call("POST", "/api/history/reveal", { phone: PHONE_B, orderId: order1 }, false);
-  check("reveal with wrong phone rejected (404)", r.status === 404 && !(r.j && r.j.deliveredItem));
-
-  // buyer B history lists B's order only — never A's
-  r = await call("POST", "/api/history", { phone: PHONE_B }, false);
-  const histB = (r.j && r.j.orders) || [];
-  check("buyer B history has own order, NOT buyer A's", histB.some((o) => o.id === order2) && !histB.some((o) => o.id === order1));
-
-  // unknown phone -> empty history, no error
-  r = await call("POST", "/api/history", { phone: "03001234567" }, false);
-  check("history for unknown phone is an empty list", r.status === 200 && Array.isArray(r.j.orders) && r.j.orders.length === 0);
-
-  // pending order cannot be revealed
-  r = await call("POST", "/api/order", { productId: demoAuto.id, buyerName: "Buyer One", buyerPhone: PHONE_A, tid: "TID-555" }, false);
-  const order5 = r.j.orderId;
-  check("pending order #5 created for reveal test", !!order5);
-  r = await call("POST", "/api/history/reveal", { phone: PHONE_A, orderId: order5 }, false);
-  check("reveal of a PENDING order refused, no item leaked", r.status === 400 && !(r.j && r.j.deliveredItem));
-
-  // history page + links + copy-button markup
-  const histResp = await fetch(BASE + "/history");
-  const histHtml = await histResp.text();
-  check("history page loads with lookup form", histResp.status === 200 && histHtml.includes("Meri History Dekhein"));
-  check("history page has reveal + copy code", histHtml.includes("/api/history/reveal") && histHtml.includes("copyEl"));
+  // 16h. HISTORY — Mani ke order par public phone-based history RETIRE ho
+  // gayi hai: /history ab /account par redirect hoti hai, history sirf
+  // logged-in customer ke apne dashboard mein hai. Guest ka claim/copy
+  // Track Order ki delivery view par barqarar hai (section 13 mein
+  // delivered item + copy pehle hi verify hai).
+  const histResp = await fetch(BASE + "/history", { redirect: "manual" });
+  check("/history redirects to /account (account-only history)", histResp.status >= 300 && histResp.status < 400 && (histResp.headers.get("location") || "").includes("/account"), "status=" + histResp.status);
+  r = await call("POST", "/api/history", { phone: "03001112223" }, false);
+  check("retired /api/history endpoint is gone (404)", r.status === 404);
+  r = await call("POST", "/api/history/reveal", { phone: "03001112223", orderId: order1 }, false);
+  check("retired /api/history/reveal endpoint is gone (404)", r.status === 404);
   const homeHist = await (await fetch(BASE + "/")).text();
-  check("storefront links to /history", homeHist.includes('href="/history"'));
+  check("storefront has NO /history link anymore", !homeHist.includes('href="/history"'));
   check("checkout paybox has Easypaisa copy button", homeHist.includes('id="payNum"') && homeHist.includes("copyEl('payNum'"));
   const trackHtml = await (await fetch(BASE + "/track")).text();
-  check("track page links to /history and has delivery copy button", trackHtml.includes('href="/history"') && trackHtml.includes("copyEl(\\'trackItem\\'"));
+  check("track page has NO /history link", !trackHtml.includes('href="/history"'));
+  check("track page keeps the guest delivery copy button (guest claim/copy)", trackHtml.includes("copyEl(\\'trackItem\\'"));
+  const acctHistHtml = await (await fetch(BASE + "/account")).text();
+  check("account dashboard carries the purchase history (Mere Orders)", acctHistHtml.includes("Mere Orders") && acctHistHtml.includes("/api/user/overview"));
 
-  // rate limit: 20 history-bucket hits per hour per IP. This section already
-  // used 7 (history A, reveal ok, reveal wrong-ID, reveal wrong-phone,
-  // history B, history unknown, reveal pending) — so exactly 13 more succeed.
-  let loopOk = 0, got429 = false;
-  for (let i = 0; i < 30; i++) {
-    const rr = await call("POST", "/api/history", { phone: "03005550001" }, false);
-    if (rr.status === 429) { got429 = true; break; }
-    if (rr.status === 200) loopOk++;
-  }
-  check("history lookups capped at 20/hour per IP (429 after limit)", got429 && loopOk === 13, "loopOk=" + loopOk);
+  // 19. RICHNESS — product images, featured + search + detail modal, sold
+  // counts, announcement bar, FILE delivery, coupons. (Ye section 16w se
+  // PEHLE chalti hai taake is ke register/login 16w ki rate-limit aur
+  // lockout ginTi ko kharab na karein; apne alag products/user use karti hai.)
+  const PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const PDF_TEXT = "%PDF-1.4 RICH-EBOOK-CONTENT-98765 mani store test file";
+
+  // --- product image upload ---
+  r = await call("POST", "/api/admin/product-image", { data: "data:image/png;base64," + PNG_B64 });
+  check("admin uploads a product image (PNG)", r.status === 200 && !!r.j.imageUrl, r.j && r.j.imageUrl);
+  const imgUrl = r.j.imageUrl;
+  const imgResp = await fetch(BASE + imgUrl);
+  const imgBuf = Buffer.from(await imgResp.arrayBuffer());
+  check("uploaded image is served back as image/png", imgResp.status === 200 && (imgResp.headers.get("content-type") || "").includes("image/png") && imgBuf.equals(Buffer.from(PNG_B64, "base64")));
+  r = await call("POST", "/api/admin/product-image", { data: "data:text/plain;base64," + Buffer.from("hello").toString("base64") });
+  check("non-image upload rejected (400)", r.status === 400);
+  r = await call("POST", "/api/admin/product-image", { data: "data:image/png;base64," + Buffer.alloc(2 * 1024 * 1024 + 16, 7).toString("base64") });
+  check("image over 2 MB rejected (400)", r.status === 400);
+  let probe3 = await rawCall("POST", "/api/admin/product-image", { data: "data:image/png;base64," + PNG_B64 }, null);
+  check("image upload blocked without admin login (401)", probe3.status === 401);
+  probe3 = await rawCall("POST", "/api/admin/product-file", { data: "data:application/pdf;base64," + Buffer.from(PDF_TEXT).toString("base64"), filename: "x.pdf" }, null);
+  check("file upload blocked without admin login (401)", probe3.status === 401);
+  probe3 = await rawCall("POST", "/api/admin/coupon", { code: "HACK10", kind: "percent", value: 10 }, null);
+  check("coupon create blocked without admin login (401)", probe3.status === 401);
+
+  // --- featured product with image ---
+  r = await call("POST", "/api/admin/product", { name: "Rich Featured Course", category: "Courses", price: 400, type: "auto", description: "Featured course with image", imageUrl: imgUrl, featured: true });
+  check("admin creates featured product with image", r.j.ok === true);
+  r = await call("GET", "/api/admin/overview");
+  const featProd = r.j.products.find((p) => p.name === "Rich Featured Course");
+  r = await call("POST", "/api/admin/stock", { productId: featProd.id, lines: "FEAT-1\nFEAT-2\nFEAT-3\nFEAT-4" });
+  check("featured product stocked (4)", r.j.stockLeft === 4);
+  r = await call("GET", "/api/products", null, false);
+  const featPub = r.j.products.find((p) => p.id === featProd.id);
+  check("public product carries imageUrl + featured + sold 0", !!featPub && featPub.imageUrl === imgUrl && featPub.featured === true && featPub.sold === 0);
+  const homeRich = await (await fetch(BASE + "/")).text();
+  check("homepage has a Featured section on top (before main grid)", homeRich.includes('id="featuredGrid"') && homeRich.indexOf('id="featuredGrid"') < homeRich.indexOf('id="grid"'));
+  check("featured card renders the product image + ⭐ badge", homeRich.includes('<img class="cardimg" src="' + imgUrl + '"') && homeRich.includes("⭐ Featured"));
+  check("homepage has live search bar + product detail modal", homeRich.includes('id="pSearch"') && homeRich.includes('id="detailModal"') && homeRich.includes("openDetail"));
+  check("cards carry data-name for live search filtering", homeRich.includes('data-name="rich featured course"'));
+  check("buy modal has a coupon field", homeRich.includes('id="bCoupon"') && homeRich.includes("/api/coupon/check"));
+
+  // --- announcement bar: hidden when empty, shows when set, hides again ---
+  check("no announcement bar while setting is empty", !homeRich.includes('class="announce"'));
+  r = await call("POST", "/api/admin/settings", { announcement: "Eid Sale — har product par khaas offer!" });
+  check("admin sets announcement text", r.j.ok === true);
+  const homeAnn = await (await fetch(BASE + "/")).text();
+  check("announcement bar shows on homepage with the text", homeAnn.includes('class="announce"') && homeAnn.includes("Eid Sale"));
+  const trackAnn = await (await fetch(BASE + "/track")).text();
+  check("announcement bar shows on track page too", trackAnn.includes("Eid Sale"));
+  r = await call("POST", "/api/admin/settings", { announcement: "" });
+  const homeAnn2 = await (await fetch(BASE + "/")).text();
+  check("announcement bar hides again when cleared", !homeAnn2.includes('class="announce"'));
+
+  // --- sold count: 0 -> pending order (still 0) -> approved (1) ---
+  r = await call("POST", "/api/admin/product", { name: "Sold Counter Item", category: "Testing", price: 100, type: "auto", description: "sold counter" });
+  r = await call("GET", "/api/admin/overview");
+  const soldProd = r.j.products.find((p) => p.name === "Sold Counter Item");
+  r = await call("POST", "/api/admin/stock", { productId: soldProd.id, lines: "SOLD-1\nSOLD-2" });
+  r = await call("GET", "/api/products", null, false);
+  check("sold count starts at 0 (asal orders se gina jata hai)", r.j.products.find((p) => p.id === soldProd.id).sold === 0);
+  r = await call("POST", "/api/order", { productId: soldProd.id, buyerName: "Sold Buyer", buyerPhone: "03012121212", tid: "TID-SOLD-1" }, false);
+  const soldOrder = r.j.orderId;
+  r = await call("GET", "/api/products", null, false);
+  check("pending order does NOT raise sold count", r.j.products.find((p) => p.id === soldProd.id).sold === 0);
+  r = await call("POST", "/api/admin/order/decide", { orderId: soldOrder, action: "approve" });
+  r = await call("GET", "/api/products", null, false);
+  check("approved order raises sold count to 1", r.j.products.find((p) => p.id === soldProd.id).sold === 1);
+
+  // --- FILE product end-to-end ---
+  r = await call("POST", "/api/admin/product-file", { data: "data:application/pdf;base64," + Buffer.from(PDF_TEXT).toString("base64"), filename: "guide.pdf" });
+  check("admin uploads a deliverable file (PDF)", r.status === 200 && !!r.j.fileKey && r.j.fileName === "guide.pdf" && r.j.fileSize === Buffer.byteLength(PDF_TEXT), r.j && r.j.fileName);
+  const upFile = r.j;
+  check("public products payload never leaks the file storage key", !JSON.stringify(await (await fetch(BASE + "/api/products")).json()).includes(upFile.fileKey));
+  r = await call("POST", "/api/admin/product-file", { data: "data:application/octet-stream;base64," + Buffer.from("MZ").toString("base64"), filename: "evil.exe" });
+  check("disallowed file type rejected (400)", r.status === 400);
+  r = await call("POST", "/api/admin/product", { name: "Rich Ebook", category: "Ebooks", price: 300, type: "file", description: "PDF ebook", fileKey: upFile.fileKey, fileName: upFile.fileName, fileSize: upFile.fileSize, fileMime: upFile.fileMime, fileQty: 2 });
+  check("admin creates FILE product (qty 2)", r.j.ok === true);
+  r = await call("GET", "/api/products", null, false);
+  const ebookPub = r.j.products.find((p) => p.name === "Rich Ebook");
+  check("FILE product public stock = 2, sold = 0", !!ebookPub && ebookPub.type === "file" && ebookPub.stock === 2 && ebookPub.sold === 0);
+  const ebookId = ebookPub.id;
+
+  // guest buys the ebook (order 1 of 2)
+  r = await call("POST", "/api/order", { productId: ebookId, buyerName: "Ebook Guest", buyerPhone: "03034343434", tid: "TID-EB-1" }, false);
+  const ebOrder1 = r.j.orderId;
+  check("guest FILE order created", !!ebOrder1);
+  let dl = await fetch(BASE + "/api/download/" + ebOrder1 + "?phone=03034343434");
+  check("download blocked before approval (404)", dl.status === 404);
+  r = await call("POST", "/api/admin/order/decide", { orderId: ebOrder1, action: "approve" });
+  check("admin approves FILE order", r.j.status === "approved");
+  r = await call("POST", "/api/track", { orderId: ebOrder1, phone: "03034343434" }, false);
+  check("track shows canDownload for approved FILE order", r.j.canDownload === true && !r.j.deliveredItem);
+  dl = await fetch(BASE + "/api/download/" + ebOrder1 + "?phone=03999999999");
+  check("download with WRONG phone blocked (403)", dl.status === 403);
+  dl = await fetch(BASE + "/api/download/" + ebOrder1);
+  check("download without any proof blocked (403)", dl.status === 403);
+  dl = await fetch(BASE + "/api/download/" + ebOrder1 + "?phone=03034343434");
+  const dlBuf = Buffer.from(await dl.arrayBuffer());
+  check("buyer downloads the exact file after approval", dl.status === 200 && dlBuf.toString() === PDF_TEXT && (dl.headers.get("content-disposition") || "").includes("guide.pdf"), "status=" + dl.status);
+
+  // --- coupons ---
+  r = await call("POST", "/api/admin/coupon", { code: "SAVE25", kind: "percent", value: 25, maxUses: 2 });
+  check("admin creates percent coupon SAVE25 (max 2 uses)", r.status === 200 && r.j.coupon.code === "SAVE25");
+  r = await call("POST", "/api/admin/coupon", { code: "SAVE25", kind: "percent", value: 10 });
+  check("duplicate coupon code rejected (409)", r.status === 409);
+  r = await call("POST", "/api/admin/coupon", { code: "FLAT100", kind: "fixed", value: 100, productId: featProd.id });
+  check("admin creates product-scoped fixed coupon FLAT100", r.status === 200 && r.j.coupon.productId === featProd.id);
+  r = await call("POST", "/api/coupon/check", { code: "SAVE25", productId: featProd.id }, false);
+  check("coupon check: 25% of Rs. 400 = Rs. 100 off, final 300", r.status === 200 && r.j.discount === 100 && r.j.finalPrice === 300);
+  r = await call("POST", "/api/coupon/check", { code: "NOPE99", productId: featProd.id }, false);
+  check("invalid coupon code rejected (400)", r.status === 400);
+  r = await call("POST", "/api/coupon/check", { code: "FLAT100", productId: soldProd.id }, false);
+  check("product-scoped coupon rejected for another product (400)", r.status === 400);
+  r = await call("POST", "/api/coupon/check", { code: "FLAT100", productId: featProd.id }, false);
+  check("fixed coupon: Rs. 100 off Rs. 400, final 300", r.status === 200 && r.j.discount === 100 && r.j.finalPrice === 300);
+
+  // guest order with SAVE25 — price/discount recorded; usage counts on APPROVAL
+  r = await call("POST", "/api/order", { productId: featProd.id, buyerName: "Coupon Guest", buyerPhone: "03056565656", tid: "TID-CP-1", couponCode: "SAVE25" }, false);
+  const cpOrder1 = r.j.orderId;
+  check("guest order with coupon: payable 300, discount 100 recorded", !!cpOrder1 && r.j.price === 300 && r.j.discount === 100, JSON.stringify(r.j).slice(0, 120));
+  r = await call("POST", "/api/track", { orderId: cpOrder1, phone: "03056565656" }, false);
+  check("track shows coupon breakdown (price 300, discount 100, SAVE25)", r.j.price === 300 && r.j.discount === 100 && r.j.couponCode === "SAVE25" && r.j.originalPrice === 400);
+  r = await call("GET", "/api/admin/overview");
+  check("coupon usage NOT counted while order is pending", (r.j.coupons.find((c) => c.code === "SAVE25") || {}).usedCount === 0);
+  r = await call("POST", "/api/admin/order/decide", { orderId: cpOrder1, action: "approve" });
+  r = await call("GET", "/api/admin/overview");
+  check("coupon usage counted on approval (1) + order in admin list carries coupon", (r.j.coupons.find((c) => c.code === "SAVE25") || {}).usedCount === 1 && (r.j.orders.find((o) => o.id === cpOrder1) || {}).couponCode === "SAVE25");
+  r = await call("POST", "/api/order", { productId: featProd.id, buyerName: "Coupon Guest", buyerPhone: "03056565656", tid: "TID-CP-2", couponCode: "SAVE25" }, false);
+  const cpOrder2 = r.j.orderId;
+  r = await call("POST", "/api/admin/order/decide", { orderId: cpOrder2, action: "approve" });
+  r = await call("GET", "/api/admin/overview");
+  check("second approval reaches the usage limit (2)", (r.j.coupons.find((c) => c.code === "SAVE25") || {}).usedCount === 2);
+  r = await call("POST", "/api/order", { productId: featProd.id, buyerName: "Coupon Guest", buyerPhone: "03056565656", tid: "TID-CP-3", couponCode: "SAVE25" }, false);
+  check("exhausted coupon rejected at order time (400)", r.status === 400 && /limit/.test(r.j.error || ""));
+  r = await call("POST", "/api/order", { productId: featProd.id, buyerName: "Coupon Guest", buyerPhone: "03056565656", tid: "TID-CP-4", couponCode: "GHOST1" }, false);
+  check("order with invalid coupon rejected (400)", r.status === 400);
+
+  // expired coupon
+  r = await call("POST", "/api/admin/coupon", { code: "TEMP10", kind: "percent", value: 10, expiresAt: Date.now() + 1200 });
+  check("short-lived coupon created", r.status === 200);
+  await new Promise((res2) => setTimeout(res2, 1400));
+  r = await call("POST", "/api/coupon/check", { code: "TEMP10", productId: featProd.id }, false);
+  check("expired coupon rejected (400)", r.status === 400 && /expire/.test(r.j.error || ""));
+
+  // --- wallet user R: top-up, FILE wallet buy, wallet+coupon ---
+  let rr2 = await rawCall("POST", "/api/auth/register", { name: "Rich User", phone: "03077770007", password: "richpass123" }, null);
+  const ckR = rr2.setCookie;
+  check("richness user R registers", rr2.status === 200 && !!ckR);
+  rr2 = await rawCall("POST", "/api/wallet/request", { amount: 1000, tid: "RICH-TID-001", accountName: "Rich Sender" }, ckR);
+  const wreqR = rr2.j && rr2.j.requestId;
+  r = await call("POST", "/api/admin/wallet/decide", { requestId: wreqR, action: "approve" });
+  check("R top-up approved -> balance 1000", r.j.balance === 1000);
+  rr2 = await rawCall("POST", "/api/purchase", { productId: ebookId }, ckR);
+  const ebOrder2 = rr2.j && rr2.j.order && rr2.j.order.id;
+  check("wallet FILE purchase: approved, canDownload, balance 700", rr2.status === 200 && rr2.j.order.status === "approved" && rr2.j.order.canDownload === true && rr2.j.balance === 700, JSON.stringify(rr2.j).slice(0, 140));
+  dl = await fetch(BASE + "/api/download/" + ebOrder2, { headers: { Cookie: ckR } });
+  const dlBuf2 = Buffer.from(await dl.arrayBuffer());
+  check("account owner downloads file via session (no phone needed)", dl.status === 200 && dlBuf2.toString() === PDF_TEXT);
+  dl = await fetch(BASE + "/api/download/" + ebOrder2 + "?phone=03034343434");
+  check("another buyer cannot download R's file with their own phone (403)", dl.status === 403);
+  r = await call("GET", "/api/products", null, false);
+  const ebookPub2 = r.j.products.find((p) => p.id === ebookId);
+  check("FILE product sold out after qty 2 (sold 2, stock 0)", ebookPub2.sold === 2 && ebookPub2.stock === 0);
+  r = await call("POST", "/api/order", { productId: ebookId, buyerName: "Late Buyer", buyerPhone: "03078787878", tid: "TID-EB-3" }, false);
+  check("third FILE purchase blocked when quantity exhausted (409)", r.status === 409);
+
+  // wallet + coupon combined
+  r = await call("POST", "/api/admin/coupon", { code: "WALLET10", kind: "percent", value: 10 });
+  check("admin creates WALLET10 coupon", r.status === 200);
+  rr2 = await rawCall("POST", "/api/purchase", { productId: soldProd.id, couponCode: "WALLET10" }, ckR);
+  check("wallet+coupon: Rs. 100 item at 10% off debits 90 (balance 610)", rr2.status === 200 && rr2.j.order.price === 90 && rr2.j.order.discount === 10 && rr2.j.balance === 610, JSON.stringify(rr2.j).slice(0, 140));
+  r = await call("GET", "/api/admin/overview");
+  check("wallet coupon usage counted at purchase (1)", (r.j.coupons.find((c) => c.code === "WALLET10") || {}).usedCount === 1);
+  rr2 = await rawCall("POST", "/api/purchase", { productId: soldProd.id, couponCode: "GHOST9" }, ckR);
+  check("wallet purchase with invalid coupon rejected (400), no debit", rr2.status === 400);
+  rr2 = await rawCall("GET", "/api/user/overview", null, ckR);
+  check("R balance still 610 after rejected coupon purchase", rr2.j.user.balance === 610);
 
   // 16w. WALLET + CUSTOMER ACCOUNTS — account banao, fund add karo (admin
   // approve), balance se khareedo, refund, block, lockout, rate limits.
@@ -274,13 +408,17 @@ async function rawCall(method, url, body, cookieVal) {
   const PA = "03011110001", PB = "03022220002", PC = "03033330003";
 
   // --- public pages par Admin link nahi; /admin route zinda hai ---
-  for (const p of ["/", "/track", "/history", "/support", "/login", "/account"]) {
+  for (const p of ["/", "/track", "/register", "/support", "/login", "/account"]) {
     const h = await (await fetch(BASE + p)).text();
     check("public page has NO admin link: " + p, !h.includes('href="/admin"'));
   }
   const adminPageResp = await fetch(BASE + "/admin");
   const adminPageHtml = await adminPageResp.text();
   check("GET /admin still serves the login/setup page", adminPageResp.status === 200 && adminPageHtml.includes("Admin"));
+  const adminScripts = [...adminPageHtml.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+  let adminScriptsOk = adminScripts.length > 0;
+  try { for (const script of adminScripts) new Function(script); } catch (e) { adminScriptsOk = false; }
+  check("admin page inline scripts parse without syntax errors", adminScriptsOk, adminScripts.length + " scripts");
   const homeW = await (await fetch(BASE + "/")).text();
   check("storefront header has auth nav (balance chip script)", homeW.includes("authNav") && homeW.includes("/api/auth/me"));
   const loginHtml = await (await fetch(BASE + "/login")).text();
@@ -324,11 +462,13 @@ async function rawCall(method, url, body, cookieVal) {
   ru = await rawCall("POST", "/api/wallet/request", { amount: 500, tid: "ab" }, cookieA2);
   check("too-short TID rejected (400)", ru.status === 400);
   ru = await rawCall("POST", "/api/wallet/request", { amount: 500, tid: "WAL-TID-001" }, cookieA2);
+  check("top-up without Easypaisa account name rejected (400)", ru.status === 400);
+  ru = await rawCall("POST", "/api/wallet/request", { amount: 500, tid: "WAL-TID-001", accountName: "Wallet Sender A" }, cookieA2);
   const wreq1 = ru.j && ru.j.requestId;
   check("A top-up request #1 created pending", ru.status === 200 && !!wreq1 && ru.j.status === "pending");
-  ru = await rawCall("POST", "/api/wallet/request", { amount: 300, tid: "WAL-TID-001" }, cookieA2);
+  ru = await rawCall("POST", "/api/wallet/request", { amount: 300, tid: "WAL-TID-001", accountName: "Wallet Sender A" }, cookieA2);
   check("duplicate top-up TID rejected (409)", ru.status === 409);
-  ru = await rawCall("POST", "/api/wallet/request", { amount: 200, tid: "WAL-TID-002" }, cookieA2);
+  ru = await rawCall("POST", "/api/wallet/request", { amount: 200, tid: "WAL-TID-002", accountName: "Wallet Sender A" }, cookieA2);
   const wreq2 = ru.j && ru.j.requestId;
   check("A top-up request #2 created", ru.status === 200 && !!wreq2);
 
@@ -337,6 +477,7 @@ async function rawCall(method, url, body, cookieVal) {
   const wr1 = (r.j.walletRequests || []).find((w) => w.id === wreq1);
   const usrA0 = (r.j.users || []).find((u) => u.phone === PA);
   check("admin overview lists wallet requests + user A (balance 0)", !!wr1 && wr1.status === "pending" && !!usrA0 && usrA0.balance === 0);
+  check("wallet request carries the sender Easypaisa account name for admin matching", !!wr1 && wr1.accountName === "Wallet Sender A", wr1 && wr1.accountName);
   check("admin stats present (users >= 1)", !!r.j.stats && r.j.stats.users >= 1 && r.j.stats.pendingWalletRequests >= 2);
   r = await call("POST", "/api/admin/wallet/decide", { requestId: wreq2, action: "reject" });
   check("admin rejects top-up #2", r.j.ok === true && r.j.status === "rejected" && r.j.balance === 0);
@@ -381,7 +522,7 @@ async function rawCall(method, url, body, cookieVal) {
   check("balance untouched after refused purchase (250)", ru.j.user.balance === 250);
 
   // --- top-up round 2 + MANUAL wallet purchase (confirmed) ---
-  ru = await rawCall("POST", "/api/wallet/request", { amount: 1000, tid: "WAL-TID-003" }, cookieA2);
+  ru = await rawCall("POST", "/api/wallet/request", { amount: 1000, tid: "WAL-TID-003", accountName: "Wallet Sender A" }, cookieA2);
   const wreq3 = ru.j && ru.j.requestId;
   r = await call("POST", "/api/admin/wallet/decide", { requestId: wreq3, action: "approve" });
   check("top-up #3 approved -> balance 1250", r.j.balance === 1250);
@@ -577,7 +718,8 @@ async function rawCall(method, url, body, cookieVal) {
   const smTxt = await smResp.text();
   check("/sitemap.xml returns 200", smResp.status === 200);
   check("sitemap.xml is an XML urlset", smTxt.startsWith("<?xml") && smTxt.includes("<urlset"));
-  check("sitemap lists all public paths", ["/", "/track", "/history", "/support", "/login", "/register"].every((p) => smTxt.includes("<loc>https://store.manimode.site" + p + "</loc>")));
+  check("sitemap lists all public paths", ["/", "/track", "/support", "/login", "/register"].every((p) => smTxt.includes("<loc>https://store.manimode.site" + p + "</loc>")));
+  check("sitemap no longer lists retired /history", !smTxt.includes("<loc>https://store.manimode.site/history</loc>"));
 
   const adminHtml = await (await fetch(BASE + "/admin")).text();
   check("/admin page carries noindex,nofollow", adminHtml.includes('<meta name="robots" content="noindex,nofollow">'));
