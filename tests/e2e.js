@@ -126,6 +126,83 @@ async function rawCall(method, url, body, cookieVal) {
   r = await call("POST", "/api/track", { orderId: order4, phone: "03000000000" }, false);
   check("rejected order tracked with note", r.j.status === "rejected" && r.j.note === "Payment nahi mili");
 
+  // 16s. SUPPORT — buyer ticket -> admin reply -> buyer sees thread on track page
+  let ticketsMade = 0;
+  r = await call("POST", "/api/support", { name: "Buyer One", phone: "03001112223", orderId: order1, message: "Assalamualaikum, delivery wala code kaam nahi kar raha." }, false);
+  check("buyer creates support ticket", r.j.ok === true && !!r.j.ticketId, r.j.ticketId);
+  if (r.j.ok) ticketsMade++;
+  const ticket1 = r.j.ticketId;
+
+  // ticket cannot be attached to someone else's order
+  r = await call("POST", "/api/support", { name: "Buyer One", phone: "03001112223", orderId: order2, message: "galat order id" }, false);
+  check("ticket with another buyer's order id rejected (400)", r.status === 400);
+
+  // message length cap
+  r = await call("POST", "/api/support", { name: "Buyer One", phone: "03001112223", orderId: "", message: "x".repeat(1001) }, false);
+  check("support message over 1000 chars rejected (400)", r.status === 400);
+
+  // admin sees the open ticket
+  r = await call("GET", "/api/admin/support");
+  const t1 = (r.j.tickets || []).find((t) => t.id === ticket1);
+  check("admin sees the open ticket with buyer message", !!t1 && t1.status === "open" && t1.messages.length === 1 && t1.messages[0].from === "buyer");
+
+  // buyer tracking order1 sees own thread (no admin reply yet)
+  r = await call("POST", "/api/track", { orderId: order1, phone: "03001112223" }, false);
+  const tkBefore = (r.j.tickets || []).find((t) => t.id === ticket1);
+  check("buyer sees own ticket thread on track page", !!tkBefore && tkBefore.messages.length === 1);
+
+  // another buyer tracking their own order does NOT see ticket1
+  r = await call("POST", "/api/track", { orderId: order2, phone: "03004445556" }, false);
+  check("other buyer cannot see the ticket thread", !(r.j.tickets || []).some((t) => t.id === ticket1));
+
+  // wrong phone cannot reply to the ticket
+  r = await call("POST", "/api/support/reply", { ticketId: ticket1, phone: "03999999999", orderId: order1, message: "main koi aur hun" }, false);
+  check("support reply with wrong phone rejected (404)", r.status === 404);
+
+  // admin replies
+  r = await call("POST", "/api/admin/support/reply", { ticketId: ticket1, message: "Walaikum assalam! Naya code bhej diya hai, check karein." });
+  check("admin replies to ticket", r.j.ok === true);
+
+  // buyer sees the admin reply via track lookup
+  r = await call("POST", "/api/track", { orderId: order1, phone: "03001112223" }, false);
+  const tkAfter = (r.j.tickets || []).find((t) => t.id === ticket1);
+  check("buyer sees admin reply on track page", !!tkAfter && tkAfter.messages.length === 2 && tkAfter.messages[1].from === "admin" && tkAfter.messages[1].text.includes("Naya code"));
+
+  // buyer follow-up reply works
+  r = await call("POST", "/api/support/reply", { ticketId: ticket1, phone: "03001112223", orderId: order1, message: "Shukriya, masla hal ho gaya." }, false);
+  check("buyer follow-up reply works", r.j.ok === true);
+
+  // admin marks resolved -> buyer sees resolved + full thread
+  r = await call("POST", "/api/admin/support/status", { ticketId: ticket1, status: "resolved" });
+  check("admin marks ticket resolved", r.j.ok === true && r.j.status === "resolved");
+  r = await call("POST", "/api/track", { orderId: order1, phone: "03001112223" }, false);
+  const tkRes = (r.j.tickets || []).find((t) => t.id === ticket1);
+  check("buyer sees resolved ticket with full thread", !!tkRes && tkRes.status === "resolved" && tkRes.messages.length === 3);
+
+  // admin can reopen
+  r = await call("POST", "/api/admin/support/status", { ticketId: ticket1, status: "open" });
+  check("admin can reopen ticket", r.j.ok === true && r.j.status === "open");
+
+  // activity log recorded the support reply
+  r = await call("GET", "/api/admin/overview");
+  check("activity log has support.reply", (r.j.activity || []).map((a) => a.action).includes("support.reply"));
+
+  // support page loads and is linked from the storefront
+  const supResp = await fetch(BASE + "/support");
+  const supHtml = await supResp.text();
+  check("support page loads", supResp.status === 200 && supHtml.includes("Support"));
+  const homeSup = await (await fetch(BASE + "/")).text();
+  check("storefront links to /support", homeSup.includes('href="/support"'));
+
+  // rate limit: max 5 ticket creations per hour per IP (ticket1 already used 1)
+  for (let i = 0; i < 10 && ticketsMade < 5; i++) {
+    const rr = await call("POST", "/api/support", { name: "RL Tester", phone: "03009998887", orderId: "", message: "rate limit test " + i }, false);
+    if (rr.j && rr.j.ok) ticketsMade++;
+  }
+  check("ticket creations capped at 5 per hour", ticketsMade === 5, "made=" + ticketsMade);
+  r = await call("POST", "/api/support", { name: "RL Tester", phone: "03009998887", orderId: "", message: "one too many" }, false);
+  check("6th ticket within the hour rejected (429)", r.status === 429);
+
   // 16b. every admin endpoint rejects unauthenticated callers
   const adminEndpoints = [
     ["GET", "/api/admin/overview", null],
@@ -138,6 +215,9 @@ async function rawCall(method, url, body, cookieVal) {
     ["POST", "/api/admin/change-password", { currentPassword: "a", newPassword: "bbbbbb" }],
     ["POST", "/api/admin/logout-all", {}],
     ["POST", "/api/admin/logout", {}],
+    ["GET", "/api/admin/support", null],
+    ["POST", "/api/admin/support/reply", { ticketId: "x", message: "y" }],
+    ["POST", "/api/admin/support/status", { ticketId: "x", status: "resolved" }],
   ];
   let allBlocked = true;
   for (const [m, u, b] of adminEndpoints) {
