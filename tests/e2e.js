@@ -545,6 +545,50 @@ async function rawCall(method, url, body, cookieVal) {
   check("storefront shows MANI STORE + Easypaisa number", home.includes("MANI STORE") && home.includes("03440217404"));
   check("storefront does NOT claim auto payment detection", !/auto.?detect|automatic verification/i.test(home.replace("koi auto-detection nahi hota", "")));
 
+  // 18. SEO — head meta, OG/Twitter, canonical, JSON-LD, robots.txt, sitemap.xml, single h1, noindex pages
+  check("homepage has meta description", home.includes('<meta name="description" content="MANI STORE by Mani Mode'));
+  check("homepage has meta keywords", home.includes('<meta name="keywords" content="MANI STORE, Mani Mode'));
+  check("homepage robots meta is index,follow", home.includes('<meta name="robots" content="index,follow">'));
+  check("homepage title follows SEO pattern", home.includes("<title>MANI STORE — Digital Products, Delivered Automatically | By Mani Mode</title>"));
+  check("homepage canonical points to store root", home.includes('<link rel="canonical" href="https://store.manimode.site/">'));
+  check("homepage has Open Graph tags", home.includes('property="og:title"') && home.includes('property="og:description"') && home.includes('property="og:type" content="website"') && home.includes('property="og:url" content="https://store.manimode.site/"') && home.includes('property="og:site_name" content="MANI STORE"'));
+  check("homepage has Twitter summary card", home.includes('<meta name="twitter:card" content="summary">'));
+  const ldMatch = home.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/);
+  let ldOk = false, ldNoPhone = false;
+  if (ldMatch) {
+    try {
+      const ld = JSON.parse(ldMatch[1]);
+      ldOk = ld["@type"] === "Store" && ld.name === "MANI STORE" && ld.url === "https://store.manimode.site/";
+      ldNoPhone = !("telephone" in ld) && !/923317568033/.test(ldMatch[1]);
+    } catch (e) {}
+  }
+  check("homepage JSON-LD parses as valid Store schema", ldOk);
+  check("homepage JSON-LD contains NO phone number", ldNoPhone);
+  check("homepage has exactly one <h1>", (home.match(/<h1[\s>]/g) || []).length === 1);
+  check("homepage html lang=en", home.includes('<html lang="en">'));
+
+  const robotsResp = await fetch(BASE + "/robots.txt");
+  const robotsTxt = await robotsResp.text();
+  check("/robots.txt returns 200", robotsResp.status === 200);
+  check("robots.txt disallows /admin and /api/", robotsTxt.includes("Disallow: /admin") && robotsTxt.includes("Disallow: /api/"));
+  check("robots.txt declares the sitemap", robotsTxt.includes("Sitemap: https://store.manimode.site/sitemap.xml"));
+
+  const smResp = await fetch(BASE + "/sitemap.xml");
+  const smTxt = await smResp.text();
+  check("/sitemap.xml returns 200", smResp.status === 200);
+  check("sitemap.xml is an XML urlset", smTxt.startsWith("<?xml") && smTxt.includes("<urlset"));
+  check("sitemap lists all public paths", ["/", "/track", "/history", "/support", "/login", "/register"].every((p) => smTxt.includes("<loc>https://store.manimode.site" + p + "</loc>")));
+
+  const adminHtml = await (await fetch(BASE + "/admin")).text();
+  check("/admin page carries noindex,nofollow", adminHtml.includes('<meta name="robots" content="noindex,nofollow">'));
+  const accountHtml = await (await fetch(BASE + "/account")).text();
+  check("/account page carries noindex,nofollow", accountHtml.includes('<meta name="robots" content="noindex,nofollow">'));
+  const seoTrackHtml = await (await fetch(BASE + "/track")).text();
+  check("/track has its own title + canonical", seoTrackHtml.includes("<title>Track Your Order — MANI STORE") && seoTrackHtml.includes('<link rel="canonical" href="https://store.manimode.site/track">'));
+  const regResp = await fetch(BASE + "/register");
+  const regHtml = await regResp.text();
+  check("/register page loads with its own title + canonical", regResp.status === 200 && regHtml.includes("<title>Create Account — MANI STORE") && regHtml.includes('<link rel="canonical" href="https://store.manimode.site/register">'));
+
   console.log(failures === 0 ? "\nALL TESTS PASSED" : "\n" + failures + " TEST(S) FAILED");
   process.exit(failures ? 1 : 0);
 })().catch((e) => { console.error("TEST ERROR", e); process.exit(1); });
