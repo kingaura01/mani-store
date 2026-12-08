@@ -207,6 +207,12 @@ function buyerCanSeeTicket(t, phone, orderId) {
   return true;
 }
 
+/* ------------------------- History rate limiting -------------------------
+   History lookup / reveal par per-IP limit (20/hour) taake koi numberon ki
+   list ghuma ghuma kar doosron ke orders na dhoond sakay. */
+const HISTORY_MAX = 20;
+const historyHits = new Map(); // ip -> [timestamps]
+
 /* ------------------------------ Public API ------------------------------- */
 app.get("/health", (req, res) => res.json({ ok: true, service: SERVICE, developer: DEVELOPER }));
 
@@ -253,6 +259,50 @@ app.post("/api/track", async (req, res) => {
     createdAt: order.createdAt,
     tickets,
   });
+});
+
+/* --------------------------- Customer history ----------------------------
+   Buyer apne phone number se apne tamam orders dekh sakta hai, aur agar
+   delivery wali screen network ki wajah se kho gayi ho to approved order
+   ka item Order ID dobara likh kar yahan se wapas le (copy kar) sakta hai.
+   List mein delivered item KABHI nahi bheja jata — wo sirf reveal par
+   milta hai, aur reveal ke liye phone + order ID dono ka match lazmi hai
+   (bilkul Track Order wala saboot). */
+app.post("/api/history", async (req, res) => {
+  const db = await loadDb();
+  const phone = String((req.body || {}).phone || "").trim();
+  if (!phone) return res.status(400).json({ error: "Apna phone / WhatsApp number likhein jo order karte waqt diya tha." });
+  const ip = clientIp(req);
+  if (hitsLimited(historyHits, ip, HISTORY_MAX, 60 * 60 * 1000)) {
+    return res.status(429).json({ error: "Bohat zyada koshishein ho gayi hain — kuch dair baad dobara try karein." });
+  }
+  hitsNote(historyHits, ip);
+  const orders = db.orders
+    .filter((o) => o.buyerPhone === phone)
+    .map((o) => ({ id: o.id, productName: o.productName, price: o.price, type: o.type, status: o.status, createdAt: o.createdAt }));
+  res.json({ ok: true, orders });
+});
+
+app.post("/api/history/reveal", async (req, res) => {
+  const db = await loadDb();
+  const { phone, orderId } = req.body || {};
+  const ph = String(phone || "").trim();
+  const ip = clientIp(req);
+  if (hitsLimited(historyHits, ip, HISTORY_MAX, 60 * 60 * 1000)) {
+    return res.status(429).json({ error: "Bohat zyada koshishein ho gayi hain — kuch dair baad dobara try karein." });
+  }
+  hitsNote(historyHits, ip);
+  const order = db.orders.find((o) => o.id === String(orderId || "").trim().toUpperCase());
+  if (!order || order.buyerPhone !== ph) {
+    return res.status(404).json({ error: "Order nahi mila — Order ID aur wahi phone number likhein jo order karte waqt diya tha." });
+  }
+  if (order.status !== "approved") {
+    return res.status(400).json({ error: "Ye order abhi approved nahi hai — delivery sirf approved order ki nazar aati hai." });
+  }
+  if (order.type !== "auto") {
+    return res.json({ ok: true, deliveredItem: null, message: "Ye ek MANUAL service order hai jo confirm ho chuka hai — is ki delivery admin khud karega, yahan copy karne ke liye koi item nahi hai." });
+  }
+  res.json({ ok: true, deliveredItem: order.deliveredItem });
 });
 
 /* ------------------------------ Support API ------------------------------ */
@@ -620,8 +670,15 @@ table{font-size:13px}td,th{padding:7px 6px}
 function pageShell(title, storeName, body) {
   return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${esc(title)}</title><meta name="theme-color" content="#0a0618"><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%237c3aed'/%3E%3Cstop offset='1' stop-color='%23d946ef'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='100' height='100' rx='24' fill='url(%23g)'/%3E%3Ctext x='50' y='70' font-size='56' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='bold'%3EM%3C/text%3E%3C/svg%3E"><link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;700;800&display=swap" rel="stylesheet"><style>${CSS}</style></head><body>
-<header><div class="logo">${esc(storeName)} <span>✦</span></div><nav><a href="/">Store</a><a href="/track">Track Order</a><a href="/support">Support</a><a href="/admin">Admin</a></nav></header>
-<div class="wrap">${body}</div><footer><div class="footer-title">${esc(storeName)} — By ${DEVELOPER}</div><div class="footer-sub">Need help? Contact our support team or follow our official WhatsApp channel.</div><div class="footer-links"><a class="footer-link wa" href="https://wa.me/923317568033" target="_blank" rel="noopener noreferrer" aria-label="WhatsApp support +923317568033">✆ WhatsApp Support · +923317568033</a><a class="footer-link channel" href="https://whatsapp.com/channel/0029Vb60cZWI1rcauQ1lpn0Y" target="_blank" rel="noopener noreferrer" aria-label="Join ${esc(storeName)} WhatsApp channel">◉ Join WhatsApp Channel</a><a class="footer-link" href="/support">✉ Support Tickets</a></div><div class="footer-meta">Payments via Easypaisa · TID verification by store admin · Official updates on WhatsApp</div></footer></body></html>`;
+<header><div class="logo">${esc(storeName)} <span>✦</span></div><nav><a href="/">Store</a><a href="/track">Track Order</a><a href="/history">History</a><a href="/support">Support</a><a href="/admin">Admin</a></nav></header>
+<div class="wrap">${body}</div><footer><div class="footer-title">${esc(storeName)} — By ${DEVELOPER}</div><div class="footer-sub">Need help? Contact our support team or follow our official WhatsApp channel.</div><div class="footer-links"><a class="footer-link wa" href="https://wa.me/923317568033" target="_blank" rel="noopener noreferrer" aria-label="WhatsApp support +923317568033">✆ WhatsApp Support · +923317568033</a><a class="footer-link channel" href="https://whatsapp.com/channel/0029Vb60cZWI1rcauQ1lpn0Y" target="_blank" rel="noopener noreferrer" aria-label="Join ${esc(storeName)} WhatsApp channel">◉ Join WhatsApp Channel</a><a class="footer-link" href="/support">✉ Support Tickets</a><a class="footer-link" href="/history">📜 My History</a></div><div class="footer-meta">Payments via Easypaisa · TID verification by store admin · Official updates on WhatsApp</div></footer><script>
+function copyDone(btn){if(!btn)return;var old=btn.textContent;btn.textContent='Copied ✓';btn.disabled=true;setTimeout(function(){btn.textContent=old;btn.disabled=false;},1600);}
+function copyText(txt,btn){
+  function fallback(){var ta=document.createElement('textarea');ta.value=txt;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.focus();ta.select();try{document.execCommand('copy');}catch(e){}document.body.removeChild(ta);copyDone(btn);}
+  if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(txt).then(function(){copyDone(btn);},fallback);}else{fallback();}
+}
+function copyEl(id,btn){var el=document.getElementById(id);if(el)copyText(el.textContent.trim(),btn);}
+</script></body></html>`;
 }
 
 app.get("/", async (req, res) => {
@@ -646,7 +703,7 @@ app.get("/", async (req, res) => {
     <div class="grid" id="grid">${cards || "<p>No products yet.</p>"}</div>
     <div class="modal" id="buyModal"><div class="box">
       <h3 id="buyTitle" style="margin-top:0"></h3>
-      <div class="paybox">Easypaisa par payment bhejein:<br>Number: <b>${esc(db.settings.easypaisaNumber)}</b><br>Account Title: <b>${esc(db.settings.easypaisaTitle)}</b><br>Amount: <b id="buyAmount"></b><br><small>Payment ke baad mili hui <b>TID</b> neeche lazmi likhein. Admin TID verify karke order approve karega — koi auto-detection nahi hota, is liye TID sahi likhein.</small></div>
+      <div class="paybox">Easypaisa par payment bhejein:<br>Number: <b id="payNum">${esc(db.settings.easypaisaNumber)}</b> <button type="button" class="btn small" onclick="copyEl('payNum',this)">📋 Copy</button><br>Account Title: <b>${esc(db.settings.easypaisaTitle)}</b><br>Amount: <b id="buyAmount"></b><br><small>Payment ke baad mili hui <b>TID</b> neeche lazmi likhein. Admin TID verify karke order approve karega — koi auto-detection nahi hota, is liye TID sahi likhein.</small></div>
       <div id="buyMsg"></div>
       <label>Your name</label><input id="bName" autocomplete="name">
       <label>Your phone / WhatsApp</label><input id="bPhone" autocomplete="tel">
@@ -709,6 +766,7 @@ app.get("/track", async (req, res) => {
     <label>Phone number (jo order karte waqt diya tha)</label><input id="tPhone">
     <button class="btn" onclick="track()">Check Status</button>
     <div id="tOut"></div>
+    <p style="color:#8fa1c7;font-size:14px">📜 Delivery wali screen kho gayi thi ya purana order chahiye? <a href="/history">History page</a> par sirf apna phone number likh kar apne tamam orders dekh sakte hain — approved order ka item wahan se dobara copy bhi ho jayega.</p>
     <p style="color:#8fa1c7;font-size:14px">Delivery ya payment ka koi masla ho to <a href="/support">Support ko naya message bhejein</a> — admin ka jawab isi page par, apne order ke neeche, conversation ki shakal mein nazar aayega.</p></div>
     <script>
       let lastOrder='',lastPhone='';
@@ -719,7 +777,7 @@ app.get("/track", async (req, res) => {
         if(!r.ok){out.innerHTML='<div class="msg err">'+j.error+'</div>';return;}
         let h='<p><b>'+j.productName+'</b> — Rs. '+j.price+'<br>Status: <span class="status st-'+j.status+'">'+j.status.toUpperCase()+'</span></p>';
         if(j.status==='pending')h+='<p style="color:#8fa1c7">Aap ki TID verify ho rahi hai. Admin ke approve karte hi delivery yahin nazar aayegi.</p>';
-        if(j.status==='approved'&&j.type==='auto')h+='<p>Your delivery:</p><div class="delivered">'+(j.deliveredItem||'')+'</div>';
+        if(j.status==='approved'&&j.type==='auto')h+='<p>Your delivery:</p><div class="delivered" id="trackItem">'+esc(j.deliveredItem||'')+'</div><button class="btn small" style="margin-top:8px" onclick="copyEl(\'trackItem\',this)">📋 Copy Item</button>';
         if(j.status==='approved'&&j.type==='manual')h+='<div class="msg ok">Order confirmed! Admin jald aap se rabta karke service deliver karega.${wa ? " Support WhatsApp: " + esc(wa) : ""}</div>';
         if(j.note)h+='<p>Note: '+j.note+'</p>';
         if(j.status==='rejected'||j.status==='cancelled')h+='<p style="color:#ff9a9a">Ye order '+j.status+' ho gaya hai. Masla ho to support se rabta karein.</p>';
@@ -743,6 +801,61 @@ app.get("/track", async (req, res) => {
       function esc(s){const d=document.createElement('div');d.textContent=s==null?'':s;return d.innerHTML;}
     </script>`;
   res.send(pageShell("Track Order — " + db.settings.storeName, db.settings.storeName, body));
+});
+
+app.get("/history", async (req, res) => {
+  const db = await loadDb();
+  const body = `
+    <div class="panel"><h3 style="margin-top:0">📜 Meri History — Purane Orders</h3>
+    <p style="color:#8fa1c7">Wahi phone / WhatsApp number likhein jo order karte waqt diya tha — aap ke tamam orders yahan nazar aa jayenge. Agar delivery wali screen network ki wajah se kho gayi thi, to approved order ka item yahan se dobara dekh aur <b>copy</b> kar sakte hain.</p>
+    <label>Phone / WhatsApp number</label><input id="hPhone" autocomplete="tel">
+    <button class="btn" onclick="loadHistory()">Meri History Dekhein</button>
+    <div id="hOut" style="margin-top:14px"></div></div>
+    <script>
+      let hPhoneVal='';
+      function statusLabel(o){
+        if(o.status==='pending')return '<span class="status st-pending">PENDING</span>';
+        if(o.status==='approved')return o.type==='auto'?'<span class="status st-approved">APPROVED — DELIVERED</span>':'<span class="status st-approved">CONFIRMED</span>';
+        if(o.status==='rejected')return '<span class="status st-rejected">REJECTED</span>';
+        if(o.status==='cancelled')return '<span class="status st-cancelled">CANCELLED</span>';
+        return esc(o.status.toUpperCase());
+      }
+      async function loadHistory(){
+        hPhoneVal=document.getElementById('hPhone').value;
+        const r=await fetch('/api/history',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({phone:hPhoneVal})});
+        const j=await r.json();const out=document.getElementById('hOut');
+        if(!r.ok){out.innerHTML='<div class="msg err">'+j.error+'</div>';return;}
+        if(!j.orders.length){out.innerHTML='<div class="msg err">Is number par koi order nahi mila — wahi number likhein jo order karte waqt diya tha.</div>';return;}
+        let h='<table><tr><th>Order ID</th><th>Product</th><th>Date</th><th>Price</th><th>Status</th><th></th></tr>';
+        j.orders.forEach(function(o){
+          h+='<tr><td><b>'+o.id+'</b></td><td>'+esc(o.productName)+'</td><td><small>'+new Date(o.createdAt).toLocaleString()+'</small></td><td>Rs. '+o.price+'</td><td>'+statusLabel(o)+'</td><td>';
+          if(o.status==='approved'&&o.type==='auto')h+='<button class="btn small" onclick="toggleReveal(\\''+o.id+'\\')">View / Copy</button>';
+          else if(o.status==='approved')h+='<small>Service confirmed — admin rabta karega</small>';
+          h+='</td></tr>';
+          if(o.status==='approved'&&o.type==='auto'){
+            h+='<tr id="rev-'+o.id+'" class="hidden"><td colspan="6"><label>Isi order ka Order ID dobara likhein (upar isi row mein diya gaya hai):</label><input id="revId-'+o.id+'" placeholder="MS-XXXXXXXX"><button class="btn small" onclick="revealItem(\\''+o.id+'\\')">Item Dikhaein</button><div id="revOut-'+o.id+'" style="margin-top:8px"></div></td></tr>';
+          }
+        });
+        h+='</table>';
+        out.innerHTML=h;
+      }
+      function toggleReveal(id){document.getElementById('rev-'+id).classList.toggle('hidden');}
+      async function revealItem(id){
+        const typed=document.getElementById('revId-'+id).value;
+        const out=document.getElementById('revOut-'+id);
+        const r=await fetch('/api/history/reveal',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({phone:hPhoneVal,orderId:typed})});
+        const j=await r.json();
+        if(!r.ok){out.innerHTML='<div class="msg err">'+j.error+'</div>';return;}
+        if(j.deliveredItem){
+          out.innerHTML='<div class="delivered" id="item-'+id+'"></div><button class="btn small" style="margin-top:8px" onclick="copyEl(\\'item-'+id+'\\',this)">📋 Copy Item</button>';
+          document.getElementById('item-'+id).textContent=j.deliveredItem;
+        }else{
+          out.innerHTML='<div class="msg ok">'+esc(j.message||'')+'</div>';
+        }
+      }
+      function esc(s){const d=document.createElement('div');d.textContent=s==null?'':s;return d.innerHTML;}
+    </script>`;
+  res.send(pageShell("My History — " + db.settings.storeName, db.settings.storeName, body));
 });
 
 app.get("/admin", async (req, res) => {
