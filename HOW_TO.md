@@ -34,6 +34,18 @@
 
 > **Sach ye hai:** Easypaisa personal account par payment ka koi auto-pata nahi chalta. TID verify karna admin (aap) ka kaam hai — website jhooti "auto verification" ka dawa nahi karti.
 
+## Support messages kaisy parhein aur jawab dein
+1. Buyer store ke **Support** page se apna masla likh kar bhejta hai — usay ek **Ticket number** (maslan `SUP-XXXXXXXX`) mil jata hai.
+2. Admin Panel mein neeche **🎧 Support Messages** wala hissa kholein. Tamam tickets wahan nazar aate hain — naye sab se upar, aur jo abhi **OPEN** hain wo highlighted hain.
+3. Kisi ticket par **Open** dabayein — buyer ka message aur poori conversation khul jayegi.
+4. Neeche box mein apna jawab likh kar **Send Reply** dabayein.
+   - Aap ka jawab buyer ko us ke **Track Order** page par — Order ID aur phone number likhne par — usi conversation mein nazar aayega. Buyer wahi se aap ko dobara reply bhi kar sakta hai.
+   - Buyer dobara reply kare to resolved ticket khud **OPEN** ho jata hai.
+5. Masla hal ho jaye to **Mark Resolved** dabayein. Dobara kholna ho to **Reopen** hai.
+6. Har reply aur har resolved/reopen **Activity Log** mein bhi record hota hai.
+
+> Buyer ko jawab hamesha isi panel se dein — is tarah poori guftagu ek jagah rehti hai aur buyer ko bhi Track Order page par sab kuch nazar aata hai.
+
 ## Settings
 - **Store Settings** mein store ka naam, Easypaisa number, account title aur support WhatsApp number kabhi bhi badal sakte hain.
 

@@ -46,6 +46,7 @@ function defaultDb() {
     products: [],
     stock: {}, // productId -> [{ line, used, orderId }]
     orders: [],
+    tickets: [], // [{ id, name, phone, orderId, status, messages:[{from,text,ts}], createdAt, updatedAt }]
     sessions: {}, // token -> expiresAt (ms)
     activity: [], // [{ ts, ip, action, detail }] — admin activity log
   };
@@ -83,6 +84,7 @@ async function loadDb() {
   } catch (e) { /* fall through to fresh db */ }
   if (!db || typeof db !== "object" || !db.settings) db = defaultDb();
   if (!Array.isArray(db.activity)) db.activity = [];
+  if (!Array.isArray(db.tickets)) db.tickets = [];
   if (!db.sessions || typeof db.sessions !== "object") db.sessions = {};
   db = seed(db);
   dbCache = db;
@@ -173,6 +175,38 @@ function publicProduct(db, p) {
   return { id: p.id, name: p.name, category: p.category, price: p.price, type: p.type, description: p.description, stock: p.type === "auto" ? stockLeft(db, p.id) : null };
 }
 
+/* ------------------------- Support rate limiting -------------------------
+   Public support form par spam rokne ke liye per-IP limit: 1 ghante mein
+   zyada se zyada 5 naye tickets, aur buyer replies ke liye 30. */
+const SUPPORT_MSG_MAX = 1000;
+const supportCreateHits = new Map(); // ip -> [timestamps]
+const supportReplyHits = new Map(); // ip -> [timestamps]
+function hitsLimited(map, ip, max, windowMs) {
+  const now = Date.now();
+  const arr = (map.get(ip) || []).filter((t) => now - t < windowMs);
+  map.set(ip, arr);
+  return arr.length >= max;
+}
+function hitsNote(map, ip) {
+  const arr = map.get(ip) || [];
+  arr.push(Date.now());
+  map.set(ip, arr);
+}
+function publicTicket(t) {
+  return {
+    id: t.id, orderId: t.orderId || null, status: t.status,
+    createdAt: t.createdAt, updatedAt: t.updatedAt,
+    messages: (t.messages || []).map((m) => ({ from: m.from, text: m.text, ts: m.ts })),
+  };
+}
+/* Ticket sirf usi buyer ko nazar aata hai jis ka phone match kare — aur agar
+   ticket kisi order se juda hai to wo order bhi usi buyer ka hona chahiye. */
+function buyerCanSeeTicket(t, phone, orderId) {
+  if (!t || t.phone !== phone) return false;
+  if (t.orderId && t.orderId !== orderId) return false;
+  return true;
+}
+
 /* ------------------------------ Public API ------------------------------- */
 app.get("/health", (req, res) => res.json({ ok: true, service: SERVICE, developer: DEVELOPER }));
 
@@ -211,12 +245,71 @@ app.post("/api/track", async (req, res) => {
   if (!order || order.buyerPhone !== String(phone || "").trim()) {
     return res.status(404).json({ error: "Order nahi mila — Order ID aur wahi phone number likhein jo order karte waqt diya tha." });
   }
+  const tickets = db.tickets.filter((t) => buyerCanSeeTicket(t, order.buyerPhone, order.id)).map(publicTicket);
   res.json({
     id: order.id, productName: order.productName, price: order.price, type: order.type,
     status: order.status, note: order.note || "",
     deliveredItem: order.status === "approved" && order.type === "auto" ? order.deliveredItem : null,
     createdAt: order.createdAt,
+    tickets,
   });
+});
+
+/* ------------------------------ Support API ------------------------------ */
+app.post("/api/support", async (req, res) => {
+  const db = await loadDb();
+  const { name, phone, orderId, message } = req.body || {};
+  const nm = String(name || "").trim();
+  const ph = String(phone || "").trim();
+  const msg = String(message || "").trim();
+  const oid = String(orderId || "").trim().toUpperCase();
+  if (!nm) return res.status(400).json({ error: "Apna naam likhein." });
+  if (!ph) return res.status(400).json({ error: "Apna phone / WhatsApp number likhein." });
+  if (!msg) return res.status(400).json({ error: "Apna message likhein." });
+  if (msg.length > SUPPORT_MSG_MAX) return res.status(400).json({ error: "Message zyada lamba hai — " + SUPPORT_MSG_MAX + " characters ke andar likhein." });
+  if (oid) {
+    const ord = db.orders.find((o) => o.id === oid);
+    if (!ord || ord.buyerPhone !== ph) {
+      return res.status(400).json({ error: "Order ID aur phone number match nahi ho raha — Order ID check karein, ya Order ID khali chhor dein." });
+    }
+  }
+  const ip = clientIp(req);
+  if (hitsLimited(supportCreateHits, ip, 5, 60 * 60 * 1000)) {
+    return res.status(429).json({ error: "Aap is ghante mein bohat zyada messages bhej chuke hain — kuch dair baad dobara koshish karein." });
+  }
+  hitsNote(supportCreateHits, ip);
+  const ticket = {
+    id: uid("SUP"), name: nm, phone: ph, orderId: oid || null,
+    status: "open", createdAt: Date.now(), updatedAt: Date.now(),
+    messages: [{ from: "buyer", text: msg, ts: Date.now() }],
+  };
+  db.tickets.unshift(ticket);
+  await saveDb();
+  res.json({ ok: true, ticketId: ticket.id });
+});
+
+app.post("/api/support/reply", async (req, res) => {
+  const db = await loadDb();
+  const { ticketId, phone, orderId, message } = req.body || {};
+  const ph = String(phone || "").trim();
+  const msg = String(message || "").trim();
+  const oid = String(orderId || "").trim().toUpperCase() || null;
+  if (!msg) return res.status(400).json({ error: "Apna jawab likhein." });
+  if (msg.length > SUPPORT_MSG_MAX) return res.status(400).json({ error: "Message zyada lamba hai — " + SUPPORT_MSG_MAX + " characters ke andar likhein." });
+  const ticket = db.tickets.find((t) => t.id === String(ticketId || "").trim().toUpperCase());
+  if (!ticket || !buyerCanSeeTicket(ticket, ph, oid)) {
+    return res.status(404).json({ error: "Ticket nahi mila — wahi phone number likhein jo message bhejte waqt diya tha." });
+  }
+  const ip = clientIp(req);
+  if (hitsLimited(supportReplyHits, ip, 30, 60 * 60 * 1000)) {
+    return res.status(429).json({ error: "Bohat zyada replies bhej diye hain — kuch dair baad dobara koshish karein." });
+  }
+  hitsNote(supportReplyHits, ip);
+  ticket.messages.push({ from: "buyer", text: msg, ts: Date.now() });
+  ticket.updatedAt = Date.now();
+  if (ticket.status === "resolved") ticket.status = "open"; // buyer ki nayi baat par ticket dobara open
+  await saveDb();
+  res.json({ ok: true });
 });
 
 /* ------------------------------ Admin API -------------------------------- */
@@ -403,6 +496,40 @@ app.post("/api/admin/settings", requireAdmin, async (req, res) => {
   res.json({ ok: true });
 });
 
+/* --------------------------- Admin: Support ------------------------------ */
+app.get("/api/admin/support", requireAdmin, async (req, res) => {
+  const db = await loadDb();
+  res.json({ tickets: db.tickets });
+});
+
+app.post("/api/admin/support/reply", requireAdmin, async (req, res) => {
+  const db = await loadDb();
+  const { ticketId, message } = req.body || {};
+  const msg = String(message || "").trim();
+  if (!msg) return res.status(400).json({ error: "Reply likhein." });
+  if (msg.length > SUPPORT_MSG_MAX) return res.status(400).json({ error: "Reply zyada lamba hai — " + SUPPORT_MSG_MAX + " characters ke andar likhein." });
+  const ticket = db.tickets.find((t) => t.id === String(ticketId || "").trim().toUpperCase());
+  if (!ticket) return res.status(404).json({ error: "Ticket nahi mila." });
+  ticket.messages.push({ from: "admin", text: msg, ts: Date.now() });
+  ticket.updatedAt = Date.now();
+  logActivity(db, req, "support.reply", ticket.id + " · " + ticket.name + " · " + ticket.phone);
+  await saveDb();
+  res.json({ ok: true });
+});
+
+app.post("/api/admin/support/status", requireAdmin, async (req, res) => {
+  const db = await loadDb();
+  const { ticketId, status } = req.body || {};
+  if (status !== "resolved" && status !== "open") return res.status(400).json({ error: "Status sirf 'resolved' ya 'open' ho sakta hai." });
+  const ticket = db.tickets.find((t) => t.id === String(ticketId || "").trim().toUpperCase());
+  if (!ticket) return res.status(404).json({ error: "Ticket nahi mila." });
+  ticket.status = status;
+  ticket.updatedAt = Date.now();
+  logActivity(db, req, status === "resolved" ? "support.resolved" : "support.reopened", ticket.id + " · " + ticket.name + " · " + ticket.phone);
+  await saveDb();
+  res.json({ ok: true, status: ticket.status });
+});
+
 /* --------------------------------- Pages --------------------------------- */
 const CSS = `
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;background:#0b0e17;color:#e8eaf2}
@@ -438,13 +565,18 @@ table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px
 footer{text-align:center;color:#5f6f92;padding:26px;font-size:13px}
 .guide{line-height:1.75;font-size:15px;color:#cfd8f2}.guide b{color:#f5b942}
 .hidden{display:none}
+.thread{background:#0d1220;border:1px solid #22304f;border-radius:12px;padding:14px;margin:12px 0}
+.tmsg{border-radius:10px;padding:9px 12px;margin:8px 0;font-size:14px;white-space:pre-wrap;word-break:break-word}
+.tmsg.buyer{background:#131b31;border:1px solid #2b3a5f}
+.tmsg.admin{background:#0d1a12;border:1px solid #1f5136}
+tr.trow-open td{background:rgba(245,185,66,.08)}
 `;
 
 function pageShell(title, storeName, body) {
   return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${esc(title)}</title><style>${CSS}</style></head><body>
-<header><div class="logo">${esc(storeName)} <span>✦</span></div><nav><a href="/">Store</a><a href="/track">Track Order</a><a href="/admin">Admin</a></nav></header>
-<div class="wrap">${body}</div><footer>${esc(storeName)} — By ${DEVELOPER} · Payments via Easypaisa (TID verification by store admin)</footer></body></html>`;
+<header><div class="logo">${esc(storeName)} <span>✦</span></div><nav><a href="/">Store</a><a href="/track">Track Order</a><a href="/support">Support</a><a href="/admin">Admin</a></nav></header>
+<div class="wrap">${body}</div><footer>${esc(storeName)} — By ${DEVELOPER} · Payments via Easypaisa (TID verification by store admin) · <a href="/support">Support</a></footer></body></html>`;
 }
 
 app.get("/", async (req, res) => {
@@ -495,6 +627,34 @@ app.get("/", async (req, res) => {
   res.send(pageShell(db.settings.storeName + " — Digital Store", db.settings.storeName, body));
 });
 
+app.get("/support", async (req, res) => {
+  const db = await loadDb();
+  const wa = db.settings.supportWhatsApp;
+  const body = `
+    <div class="panel"><h3 style="margin-top:0">🎧 Support — Message Bhejein</h3>
+    <p style="color:#8fa1c7">Payment, delivery ya order ke baray mein koi bhi masla ho to yahan message bhejein. Admin ka jawab aap ko <a href="/track">Track Order</a> page par — apna Order ID aur phone number likhne par — isi conversation mein nazar aayega.</p>
+    ${wa ? `<p style="color:#8fa1c7">Jaldi rabta chahiye to Support WhatsApp: <b>${esc(wa)}</b></p>` : ""}
+    <div id="supMsg"></div>
+    <label>Aap ka naam</label><input id="supName" autocomplete="name">
+    <label>Phone / WhatsApp number (jo order karte waqt diya tha)</label><input id="supPhone" autocomplete="tel">
+    <label>Order ID (agar hai to — na ho to khali chhor dein)</label><input id="supOrder" placeholder="MS-XXXXXXXX">
+    <label>Message</label><textarea id="supText" rows="5" maxlength="1000" placeholder="Apna masla tafseel se likhein..."></textarea>
+    <button class="btn" id="supSend">Send Message</button>
+    </div>
+    <script>
+      document.getElementById('supSend').onclick=async()=>{
+        const body={name:document.getElementById('supName').value,phone:document.getElementById('supPhone').value,orderId:document.getElementById('supOrder').value,message:document.getElementById('supText').value};
+        const r=await fetch('/api/support',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+        const j=await r.json();const out=document.getElementById('supMsg');
+        if(!r.ok){out.innerHTML='<div class="msg err">'+j.error+'</div>';return;}
+        out.innerHTML='<div class="msg ok">Message bhej diya gaya! Aap ka Ticket: <b>'+j.ticketId+'</b><br>Ye number sambhal lein. Admin ka jawab dekhne ke liye <a href="/track">Track Order</a> page par apna Order ID aur phone number likhein — conversation wahan nazar aayegi.</div>';
+        document.getElementById('supText').value='';
+        document.getElementById('supSend').disabled=true;
+      };
+    </script>`;
+  res.send(pageShell("Support — " + db.settings.storeName, db.settings.storeName, body));
+});
+
 app.get("/track", async (req, res) => {
   const db = await loadDb();
   const wa = db.settings.supportWhatsApp;
@@ -503,10 +663,13 @@ app.get("/track", async (req, res) => {
     <label>Order ID</label><input id="tId" placeholder="MS-XXXXXXXX">
     <label>Phone number (jo order karte waqt diya tha)</label><input id="tPhone">
     <button class="btn" onclick="track()">Check Status</button>
-    <div id="tOut"></div></div>
+    <div id="tOut"></div>
+    <p style="color:#8fa1c7;font-size:14px">Delivery ya payment ka koi masla ho to <a href="/support">Support ko naya message bhejein</a> — admin ka jawab isi page par, apne order ke neeche, conversation ki shakal mein nazar aayega.</p></div>
     <script>
+      let lastOrder='',lastPhone='';
       async function track(){
-        const r=await fetch('/api/track',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({orderId:document.getElementById('tId').value,phone:document.getElementById('tPhone').value})});
+        lastOrder=document.getElementById('tId').value;lastPhone=document.getElementById('tPhone').value;
+        const r=await fetch('/api/track',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({orderId:lastOrder,phone:lastPhone})});
         const j=await r.json();const out=document.getElementById('tOut');
         if(!r.ok){out.innerHTML='<div class="msg err">'+j.error+'</div>';return;}
         let h='<p><b>'+j.productName+'</b> — Rs. '+j.price+'<br>Status: <span class="status st-'+j.status+'">'+j.status.toUpperCase()+'</span></p>';
@@ -515,7 +678,22 @@ app.get("/track", async (req, res) => {
         if(j.status==='approved'&&j.type==='manual')h+='<div class="msg ok">Order confirmed! Admin jald aap se rabta karke service deliver karega.${wa ? " Support WhatsApp: " + esc(wa) : ""}</div>';
         if(j.note)h+='<p>Note: '+j.note+'</p>';
         if(j.status==='rejected'||j.status==='cancelled')h+='<p style="color:#ff9a9a">Ye order '+j.status+' ho gaya hai. Masla ho to support se rabta karein.</p>';
+        if(j.tickets&&j.tickets.length){
+          h+='<h4 style="margin:20px 0 4px">💬 Support Conversation</h4>';
+          j.tickets.forEach(function(t){
+            h+='<div class="thread"><div><b>Ticket '+t.id+'</b>'+(t.orderId?' · Order '+t.orderId:'')+' · <span class="status '+(t.status==='open'?'st-pending':'st-approved')+'">'+t.status.toUpperCase()+'</span></div>';
+            t.messages.forEach(function(m){h+='<div class="tmsg '+(m.from==='admin'?'admin':'buyer')+'"><small>'+(m.from==='admin'?'Support (Admin)':'Aap')+' · '+new Date(m.ts).toLocaleString()+'</small><br>'+esc(m.text)+'</div>';});
+            h+='<textarea id="rep-'+t.id+'" rows="2" maxlength="1000" placeholder="Apna jawab likhein..."></textarea><button class="btn small" onclick="replyTicket(\\''+t.id+'\\',\\''+(t.orderId||'')+'\\')">Reply Bhejein</button></div>';
+          });
+        }
         out.innerHTML=h;
+      }
+      async function replyTicket(ticketId,orderId){
+        const ta=document.getElementById('rep-'+ticketId);
+        const r=await fetch('/api/support/reply',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ticketId:ticketId,phone:lastPhone,orderId:orderId,message:ta.value})});
+        const j=await r.json();
+        if(!r.ok){alert(j.error||'Reply nahi bheja ja saka.');return;}
+        track();
       }
       function esc(s){const d=document.createElement('div');d.textContent=s==null?'':s;return d.innerHTML;}
     </script>`;
@@ -556,6 +734,11 @@ app.get("/admin", async (req, res) => {
       <div id="stockOut" style="margin-top:10px"></div>
     </div>
     <div class="panel"><h3 style="margin-top:0">🧾 Orders</h3><div id="orderList"></div></div>
+    <div class="panel"><h3 style="margin-top:0">🎧 Support Messages</h3>
+      <p style="color:#8fa1c7;font-size:14px">Buyers ke support messages yahan aate hain — naye sab se upar, <b>OPEN</b> wale highlighted hain. Ticket khol kar reply karein: aap ka jawab buyer ko us ke <b>Track Order</b> page par usi conversation mein nazar aayega. Masla hal ho jaye to <b>Mark Resolved</b> kar dein.</p>
+      <div id="ticketList"></div>
+      <div id="ticketDetail"></div>
+    </div>
     <div class="panel"><h3 style="margin-top:0">⚙️ Store Settings</h3>
       <label>Store name</label><input id="setName">
       <label>Easypaisa number</label><input id="setNum">
@@ -582,6 +765,7 @@ app.get("/admin", async (req, res) => {
       <p><b>Step 3 — Stock add karein (sirf AUTO):</b> Stock wale hisse mein product chunein, aur har line mein ek deliverable likh kar paste kar dein (code, key, ya detail). Ek line sirf ek buyer ko jati hai.</p>
       <p><b>Step 4 — Order approve karein:</b> Buyer Easypaisa par payment karke TID deta hai. Orders wale hisse mein us ki TID apni Easypaisa app mein check karein — payment mil jaye to <b>Approve</b> dabayein: AUTO product ki stock line usi waqt buyer ko us ke Track Order page par nazar aa jayegi. Payment na mili ho to <b>Reject</b> kar dein.</p>
       <p><b>Note:</b> Easypaisa personal account par payment ka koi auto-pata nahi chalta — TID verify karna admin ka kaam hai. Yahi is system ka imandari wala tareeqa hai.</p>
+      <p><b>Support messages:</b> Buyer store ke <b>Support</b> page se message bhejta hai. Wo messages panel ke <b>Support Messages</b> hisse mein aate hain — ticket khol kar wahi se reply karein, buyer ko jawab us ke Track Order page par nazar aayega. Masla hal ho jaye to ticket <b>Resolved</b> kar dein; buyer dobara likhe to ticket khud open ho jata hai.</p>
       <p><b>🔐 Security note:</b> Admin password lamba aur mushkil rakhein aur <b>kisi ko na dein</b> — na dost ko, na customer ko. Waqt par <b>Activity Log</b> dekhte rahein: wahan har login aur har action record hota hai, koi aur panel chalaye to foran nazar aa jayega. Zara sa bhi shak ho to pehle <b>Log Out All Sessions</b> dabayein, phir <b>password change</b> kar dein.</p>
     </div>
   </div>
@@ -607,6 +791,7 @@ app.get("/admin", async (req, res) => {
     async function logout(){await api('/api/admin/logout',{});location.reload();}
     async function refresh(){
       const o=await api('/api/admin/overview');products=o.products;
+      loadTickets();
       $('setName').value=o.settings.storeName;$('setNum').value=o.settings.easypaisaNumber;$('setTitle').value=o.settings.easypaisaTitle;$('setWa').value=o.settings.supportWhatsApp||'';
       $('prodList').innerHTML=products.length?'<table><tr><th>Name</th><th>Cat</th><th>Price</th><th>Type</th><th>Stock</th><th></th></tr>'+products.map(p=>'<tr><td>'+esc(p.name)+'</td><td>'+esc(p.category)+'</td><td>Rs. '+p.price+'</td><td>'+p.type+'</td><td>'+(p.type==='auto'?p.stockLeft+' / '+p.stockTotal:'—')+'</td><td><button class="btn ghost small" onclick="editP(\\''+p.id+'\\')">Edit</button> <button class="btn danger small" onclick="delP(\\''+p.id+'\\')">Delete</button></td></tr>').join('')+'</table>':'<p>No products yet.</p>';
       $('sProduct').innerHTML=products.filter(p=>p.type==='auto').map(p=>'<option value="'+p.id+'">'+esc(p.name)+' (stock: '+p.stockLeft+')</option>').join('')||'<option value="">No AUTO products</option>';
@@ -623,6 +808,26 @@ app.get("/admin", async (req, res) => {
     async function saveSettings(){try{await api('/api/admin/settings',{storeName:$('setName').value,easypaisaNumber:$('setNum').value,easypaisaTitle:$('setTitle').value,supportWhatsApp:$('setWa').value});$('pMsg').innerHTML='<div class="msg ok">Settings save ho gayi.</div>';}catch(e){$('pMsg').innerHTML='<div class="msg err">'+esc(e.message)+'</div>';}}
     async function changePassword(){try{await api('/api/admin/change-password',{currentPassword:$('cpCur').value,newPassword:$('cpNew').value});$('pMsg').innerHTML='<div class="msg ok">Password change ho gaya.</div>';$('cpCur').value='';$('cpNew').value='';await refresh();}catch(e){$('pMsg').innerHTML='<div class="msg err">'+esc(e.message)+'</div>';}}
     async function logoutAll(){if(!confirm('Baqi tamam sessions khatam kar dein? Sirf ye wala browser login rahega.'))return;try{const j=await api('/api/admin/logout-all',{});$('pMsg').innerHTML='<div class="msg ok">'+j.revoked+' session(s) khatam ho gaye.</div>';await refresh();}catch(e){$('pMsg').innerHTML='<div class="msg err">'+esc(e.message)+'</div>';}}
+    let tickets=[];
+    async function loadTickets(){
+      try{
+        const j=await api('/api/admin/support');tickets=j.tickets||[];
+        $('ticketList').innerHTML=tickets.length?'<table><tr><th>Ticket</th><th>Buyer</th><th>Order</th><th>Status</th><th>Updated</th><th></th></tr>'+tickets.map(t=>'<tr class="'+(t.status==='open'?'trow-open':'')+'"><td>'+t.id+'</td><td>'+esc(t.name)+'<br><small>'+esc(t.phone)+'</small></td><td>'+(t.orderId||'—')+'</td><td><span class="status '+(t.status==='open'?'st-pending':'st-approved')+'">'+t.status.toUpperCase()+'</span></td><td><small>'+new Date(t.updatedAt).toLocaleString()+'</small></td><td><button class="btn ghost small" onclick="openTicket(\\''+t.id+'\\')">Open</button></td></tr>').join('')+'</table>':'<p>Abhi koi support message nahi.</p>';
+      }catch(e){/* panel ke baqi hisse chalte rahein */}
+    }
+    function openTicket(id){
+      const t=tickets.find(x=>x.id===id);if(!t)return;
+      $('ticketDetail').innerHTML='<div class="thread"><h4 style="margin:4px 0">Ticket '+t.id+' — '+esc(t.name)+' ('+esc(t.phone)+')'+(t.orderId?' · Order '+t.orderId:'')+'</h4>'
+        +t.messages.map(m=>'<div class="tmsg '+(m.from==='admin'?'admin':'buyer')+'"><small>'+(m.from==='admin'?'Aap (Admin)':'Buyer')+' · '+new Date(m.ts).toLocaleString()+'</small><br>'+esc(m.text)+'</div>').join('')
+        +'<textarea id="supReply" rows="3" maxlength="1000" placeholder="Buyer ke liye jawab likhein..."></textarea>'
+        +'<button class="btn small" onclick="replySupport(\\''+t.id+'\\')">Send Reply</button> '
+        +(t.status==='open'
+          ?'<button class="btn ghost small" onclick="ticketStatus(\\''+t.id+'\\',\\'resolved\\')">Mark Resolved</button>'
+          :'<button class="btn ghost small" onclick="ticketStatus(\\''+t.id+'\\',\\'open\\')">Reopen</button>')
+        +'</div>';
+    }
+    async function replySupport(id){try{await api('/api/admin/support/reply',{ticketId:id,message:$('supReply').value});await loadTickets();openTicket(id);}catch(e){$('pMsg').innerHTML='<div class="msg err">'+esc(e.message)+'</div>';}}
+    async function ticketStatus(id,status){try{await api('/api/admin/support/status',{ticketId:id,status});await loadTickets();openTicket(id);}catch(e){$('pMsg').innerHTML='<div class="msg err">'+esc(e.message)+'</div>';}}
     init();
   </script>`;
   res.send(pageShell("Admin — " + db.settings.storeName, db.settings.storeName, body));
